@@ -77,6 +77,8 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
         .label_static(t!("settings.general.row.interfaceMode.inbox"))
         .focus_group()
         .w_full().grow(1.0).shrink().min_h(0.0)
+        // The list's empty space moves the window, as the sidebar's does; cards keep their presses.
+        .window_drag()
         // Home and End go to the inbox's first and last rows, built or not: the arrows' own Home
         // and End reach only the rows built. A row not built is scrolled to, which builds it.
         .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -304,7 +306,7 @@ impl Line {
                 let open = s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.archived_expanded;
                 toggle_header(s, p, Group::Archived, open, false, App::toggle_inbox_archived)
             }
-            Line::Toggle(_) => working_header(s, p, s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.working_expanded),
+            Line::Toggle(_) => working_header(s, p, s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.working_expanded, order.group(Group::Working).len()),
             Line::Card { g, at, pos, size } => {
                 let entry = { let _paused = rune::tracked::Paused::new(); s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id) };
                 match entry {
@@ -379,8 +381,13 @@ fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
         .w_full().gap(8.0).pt(7.0)
         // From 1pt into the sidebar to 1pt short of the panel, past the 8pt gutter (`--sidebar-divider-bleed`).
         .child(el().key("inbox-working-rule").pin(Some(1.0 - inset.0), Some(0.0), Some(1.0 - inset.1 - 8.0), None).h(1.0).fill(p.border_muted))
-        .child(working_header(s, p, open));
-    if s.sidebar_inbox.height > 0.0 { shelf = shelf.max_h(s.sidebar_inbox.height * 0.4); }
+        .child(working_header(s, p, open, order.group(Group::Working).len()));
+    let total = s.sidebar_inbox.height;
+    if total > 0.0 {
+        let cap = shelf_height(s).map_or(total * 0.4, |h| h.clamp(SHELF_MIN, (total - SHELF_REST).max(SHELF_MIN)));
+        shelf = shelf.max_h(cap);
+    }
+    shelf = shelf.child(shelf_handle());
     if !shown.is_empty() {
         let rows = col().key("content").w_full().gap(2.0).growth(rune::GrowthSpec::default())
             .children(shown.into_iter().filter_map(|at| { let _paused = rune::tracked::Paused::new(); s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id) }).map(|e| card(s, p, &e, true, Group::Working, "").transition(super::tab_strip::place_change(*s.appearance_state.reduced_motion))));
@@ -389,14 +396,64 @@ fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
     shelf
 }
 
+const SHELF_MIN: f32 = 80.0;
+const SHELF_REST: f32 = 120.0;
+const SHELF_STORE: (&str, &str) = ("opencode.global.dat", "rune.inbox.workingShelfHeight");
+
+/// The Working shelf's height the user chose, from the window's state or the saved setting.
+fn shelf_height(s: &App) -> Option<f32> {
+    s.sidebar_inbox.shelf_h.or_else(|| crate::storage::json(SHELF_STORE.0, SHELF_STORE.1)?.as_f64().map(|h| h as f32))
+}
+
+/// The 9pt band on the shelf's top edge: dragging it resizes the shelf, a double press resets it.
+fn shelf_handle() -> El {
+    el().key("inbox-working-handle")
+        .pin(Some(0.0), Some(-4.0), Some(0.0), None)
+        .h(9.0)
+        .cursor(rune::Cursor::ResizeRow)
+        .no_window_drag()
+        .on_double_press(|s: &mut App, tx: &mut Tx| {
+            tx.instant();
+            s.sidebar_inbox.shelf_h = None;
+            crate::storage::set(SHELF_STORE.0, SHELF_STORE.1, "null".to_owned());
+        })
+        .on_drag(|s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+            let total = s.sidebar_inbox.height;
+            let limit = (total - SHELF_REST).max(SHELF_MIN);
+            match d.phase {
+                rune::Phase::Down => {
+                    let start = shelf_height(s).unwrap_or(total * 0.4).clamp(SHELF_MIN, limit);
+                    s.sidebar_inbox.shelf_drag_from = Some(start);
+                    tx.instant();
+                }
+                rune::Phase::Move => {
+                    let Some(from) = s.sidebar_inbox.shelf_drag_from else { return };
+                    s.sidebar_inbox.shelf_h = Some((from - d.dy).clamp(SHELF_MIN, limit).round());
+                    tx.instant();
+                }
+                rune::Phase::Up => {
+                    let from = s.sidebar_inbox.shelf_drag_from.take();
+                    if d.cancelled() {
+                        s.sidebar_inbox.shelf_h = from;
+                    } else if let Some(h) = s.sidebar_inbox.shelf_h {
+                        crate::storage::set(SHELF_STORE.0, SHELF_STORE.1, h.to_string());
+                    }
+                    tx.instant();
+                }
+            }
+        })
+}
+
 /// A group's 24pt header: 13/16 medium, muted.
 fn header(p: &Pal, id: &str, label: &str) -> El {
     row().key(format!("inbox-{id}-header")).h(24.0).w_full().px(8.0).gap(6.0).center_y().child(text(label).font(HEADER).color(p.muted).truncate())
 }
 
 /// The Working header, on the shelf or in the list: its label shimmers while it's shut.
-fn working_header(s: &App, p: &Pal, open: bool) -> El {
-    toggle_header(s, p, Group::Working, open, !open, App::toggle_inbox_working)
+fn working_header(s: &App, p: &Pal, open: bool, count: usize) -> El {
+    let header = toggle_header(s, p, Group::Working, open, !open, App::toggle_inbox_working);
+    if !open || count == 0 { return header; }
+    header.child(text(count.to_string()).key("count").font(HEADER).color(p.faint))
 }
 
 /// The header of a group that folds (`SectionHeader` with `onToggle`): a toggle whose chevron

@@ -300,7 +300,7 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
         crate::plugin_host::sidebar_surfaces_version(s, chrome().layout != crate::layout_state::TabLayout::Horizontal),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
         crate::keymap::overrides::version(),
-        sidebar_sessions_stamp(s),
+        (sidebar_sessions_stamp(s), s.sidebar_inbox.shelf_h.map(f32::to_bits)),
         super::inbox::restore_stamp(s),
         (
             crate::servers::version(),
@@ -361,6 +361,8 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        // Empty space anywhere in the sidebar moves the window; its controls keep their presses.
+        .window_drag()
         .pt(top)
         .pl(INSET_START)
         .pr(if peek_shown { INSET_END + GAP_ROOM } else { INSET_END })

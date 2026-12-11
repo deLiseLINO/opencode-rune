@@ -276,6 +276,10 @@ pub struct SidebarInboxState {
     pub asked: HashMap<String, i64>,
     /// The inbox's laid-out height: the Working shelf takes at most 40% of it.
     pub height: f32,
+    /// The Working shelf's height the user dragged it to (points), or `None` for the default cap.
+    pub shelf_h: Option<f32>,
+    /// While its handle is dragged: the shelf's height at the press.
+    pub shelf_drag_from: Option<f32>,
     /// The age labels' last tick: seconds while something works, minutes otherwise.
     tick: i64,
     tick_wake: std::cell::Cell<TickWake>,

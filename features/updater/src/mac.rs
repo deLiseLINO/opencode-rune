@@ -35,7 +35,8 @@ pub const TEAM_BUNDLE_ID: &str = if feed::STABLE { "ai.opencode.desktop" } else 
 /// `anomaly.opencode-rune.dev`, or a pull request's). A staged update must carry the running
 /// bundle's own id (`verify_bundle`).
 pub fn is_updatable_bundle_id(bundle_id: &str) -> bool {
-    bundle_id == TEAM_BUNDLE_ID
+    // Custom build: updates come from the fork's own releases, never Anomaly's feed.
+    option_env!("OPENCODE_RUNE_CUSTOM_BUILD").is_none() && bundle_id == TEAM_BUNDLE_ID
 }
 const EXPECTED_SIGNING_TEAM: &str = "5NZ4Q7NXJ4";
 
