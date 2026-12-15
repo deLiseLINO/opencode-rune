@@ -306,7 +306,7 @@ impl Line {
                 let open = s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.archived_expanded;
                 toggle_header(s, p, Group::Archived, open, false, App::toggle_inbox_archived)
             }
-            Line::Toggle(_) => working_header(s, p, s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.working_expanded, order.group(Group::Working).len()),
+            Line::Toggle(_) => counted_working_header(s, p, s.kernel.slots.untracked(&crate::restore::RESTORE).inbox.working_expanded, order),
             Line::Card { g, at, pos, size } => {
                 let entry = { let _paused = rune::tracked::Paused::new(); s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id) };
                 match entry {
@@ -381,7 +381,7 @@ fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
         .w_full().gap(8.0).pt(7.0)
         // From 1pt into the sidebar to 1pt short of the panel, past the 8pt gutter (`--sidebar-divider-bleed`).
         .child(el().key("inbox-working-rule").pin(Some(1.0 - inset.0), Some(0.0), Some(1.0 - inset.1 - 8.0), None).h(1.0).fill(p.border_muted))
-        .child(working_header(s, p, open, order.group(Group::Working).len()));
+        .child(counted_working_header(s, p, open, order));
     let total = s.sidebar_inbox.height;
     if total > 0.0 {
         let cap = shelf_height(s).map_or(total * 0.4, |h| h.clamp(SHELF_MIN, (total - SHELF_REST).max(SHELF_MIN)));
@@ -444,16 +444,21 @@ fn shelf_handle() -> El {
         })
 }
 
+fn counted_working_header(s: &App, p: &Pal, open: bool, order: &Order) -> El {
+    let header = working_header(s, p, open);
+    let count = order.group(Group::Working).len();
+    if !open || count == 0 { return header; }
+    header.child(text(count.to_string()).key("count").font(HEADER).color(p.faint))
+}
+
 /// A group's 24pt header: 13/16 medium, muted.
 fn header(p: &Pal, id: &str, label: &str) -> El {
     row().key(format!("inbox-{id}-header")).h(24.0).w_full().px(8.0).gap(6.0).center_y().child(text(label).font(HEADER).color(p.muted).truncate())
 }
 
 /// The Working header, on the shelf or in the list: its label shimmers while it's shut.
-fn working_header(s: &App, p: &Pal, open: bool, count: usize) -> El {
-    let header = toggle_header(s, p, Group::Working, open, !open, App::toggle_inbox_working);
-    if !open || count == 0 { return header; }
-    header.child(text(count.to_string()).key("count").font(HEADER).color(p.faint))
+fn working_header(s: &App, p: &Pal, open: bool) -> El {
+    toggle_header(s, p, Group::Working, open, !open, App::toggle_inbox_working)
 }
 
 /// The header of a group that folds (`SectionHeader` with `onToggle`): a toggle whose chevron

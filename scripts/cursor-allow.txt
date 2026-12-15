@@ -8,6 +8,7 @@
 # it `user-select: text`. Print the current calls with `node scripts/guardrails/cursor-allow.mjs --list`.
 
 # Resize edges
+apps/desktop/src/shell/view/inbox.rs | ResizeRow | 1 | the Working shelf's top edge: packages/ui/src/components/resize-handle.css:32 row-resize
 apps/desktop/src/plugin_host/native/browser/viewport.rs | ResizeEw | 1 | the device frame's width grip: packages/gui-plugins/src/browser/bar.css:243 ew-resize
 apps/desktop/src/plugin_host/native/browser/viewport.rs | ResizeNs | 1 | the device frame's height grip: packages/gui-plugins/src/browser/bar.css:256 ns-resize
 apps/desktop/src/plugin_host/native/browser/viewport.rs | ResizeNwse+ResizeNesw | 1 | the device frame's corner grip: packages/gui-plugins/src/browser/bar.css:268-271 nwse-resize, nesw-resize right to left
