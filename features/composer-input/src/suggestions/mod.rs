@@ -1,9 +1,9 @@
 //! The composer's suggestion machine ([`machine`], Desktop's `suggestions/machine.ts`) wired to
 //! the host, as Desktop's `composer/editor/interaction.ts` wires it: typing, the composer's keys,
 //! the + menu's Commands and Context, ↑/↓ and Shift+↑ become events, and the machine's effects
-//! become edits of the draft, focus moves and the lists' highlight. The `@` list's rows come from
-//! the host's mentions provider, the `/` list's from [`crate::slash`], and the history list's from
-//! [`history`].
+//! become edits of the draft, focus moves and the lists' highlight. The `@` and `^` lists' rows
+//! come from the host's mentions provider, the `/` list's from [`crate::slash`], and the history
+//! list's from [`history`].
 
 pub mod directory;
 pub mod history;
@@ -69,6 +69,11 @@ pub trait SuggestionsHost {
         let _ = query;
         Vec::new()
     }
+    /// Selectable `^` model row keys (`model:<provider>/<model>`) for `query`, in order.
+    fn model_suggestion_ids(&self, query: &str) -> Vec<String> {
+        let _ = query;
+        Vec::new()
+    }
     /// Selectable `/` slash command row IDs for the active query.
     fn slash_suggestion_ids(&self) -> Vec<String> {
         Vec::new()
@@ -102,7 +107,7 @@ pub trait SuggestionsHost {
     /// Closes the directory search when the draft is replaced.
     fn close_directory_search(&mut self) {}
 
-    /// Inserts the picked `@` mention pill for `key`.
+    /// Inserts the picked `@` mention or `^` model pill for `key`.
     fn pick_mention(&mut self, key: &str) {
         let _ = key;
     }
@@ -229,7 +234,7 @@ fn apply_suggestion(host: &mut dyn SuggestionsHost, effect: Effect, tx: &mut Tx)
         Effect::Select { id, complete } => {
             let pick = match &host.suggest().state {
                 Popover::History { .. } => history_index(&id).map(Pick::History),
-                Popover::Context(_) => Some(Pick::Mention(id)),
+                Popover::Context(_) | Popover::Model(_) => Some(Pick::Mention(id)),
                 Popover::CommandInline(_) | Popover::CommandMenu(_) => Some(Pick::Command(id)),
                 Popover::Directory { .. } => Some(Pick::Directory { path: id, complete }),
                 Popover::Closed | Popover::Browsing { .. } => None,
@@ -240,7 +245,7 @@ fn apply_suggestion(host: &mut dyn SuggestionsHost, effect: Effect, tx: &mut Tx)
         }
         Effect::Reveal(id) => {
             let (scroll, row) = match &host.suggest().state {
-                Popover::Context(_) => ("mentions-scroll", format!("mention-{id}")),
+                Popover::Context(_) | Popover::Model(_) => ("mentions-scroll", format!("mention-{id}")),
                 Popover::History { .. } => ("history-scroll", format!("history-row-{id}")),
                 Popover::Directory { .. } => ("directory-scroll", format!("directory-{id}")),
                 _ => ("commands-scroll", format!("command-{id}")),
@@ -254,6 +259,7 @@ fn apply_suggestion(host: &mut dyn SuggestionsHost, effect: Effect, tx: &mut Tx)
 pub fn suggestion_ids(host: &dyn SuggestionsHost) -> Vec<String> {
     match &host.suggest().state {
         Popover::Context(list) => host.mention_suggestion_ids(&list.query),
+        Popover::Model(list) => host.model_suggestion_ids(&list.query),
         Popover::CommandInline(_) | Popover::CommandMenu(_) => host.slash_suggestion_ids(),
         Popover::Directory { list, .. } if !host.directory_stale(&list.query) => host.directory_suggestion_ids(&list.query),
         Popover::History { list, .. } => history_rows(host, &list.query).into_iter().map(|(id, _)| id).collect(),
@@ -262,8 +268,9 @@ pub fn suggestion_ids(host: &dyn SuggestionsHost) -> Vec<String> {
 }
 
 /// After anything that can change the open list's rows: the highlight follows them
-/// (`popover.results`), the `@` searches follow the query, and a mention with a space
-/// that finds nothing ends, so `@` can still start prose.
+/// (`popover.results`), the `@` searches follow the query, a mention with a space that finds
+/// nothing ends, so `@` can still start prose, and a `^` that names no model ends, so `^` stays
+/// text.
 pub fn refresh_suggestions(host: &mut dyn SuggestionsHost, tx: &mut Tx) {
     host.sync_mention_search(tx);
     host.sync_directory_search(tx);
@@ -275,10 +282,11 @@ pub fn refresh_suggestions(host: &mut dyn SuggestionsHost, tx: &mut Tx) {
     for effect in step.effects {
         apply_suggestion(host, effect, tx);
     }
-    let auto_close = matches!(
-        &host.suggest().state,
-        Popover::Context(list) if list.query.chars().any(char::is_whitespace) && host.mention_whitespace_empty(&list.query)
-    );
+    let auto_close = match &host.suggest().state {
+        Popover::Context(list) => list.query.chars().any(char::is_whitespace) && host.mention_whitespace_empty(&list.query),
+        Popover::Model(_) => ids.is_empty(),
+        _ => false,
+    };
     if auto_close {
         tx.instant();
         machine::step(&mut host.suggest_mut().state, Event::Close);
@@ -289,13 +297,23 @@ pub fn refresh_suggestions(host: &mut dyn SuggestionsHost, tx: &mut Tx) {
 /// The composer's text changed by typing (`input.changed`).
 pub fn suggest_input(host: &mut dyn SuggestionsHost, tx: &mut Tx) {
     let is_context_open = matches!(host.suggest().state, Popover::Context(_));
-    let (context_match, command, directory) = {
+    // `!` commands are the shell's text; `^` names no model there.
+    let models = !host.shell_mode();
+    let (context_match, model_match, command, directory) = {
         let composer = host.composer();
         let caret = composer.range().1.min(composer.text.len());
         let before = &composer.text[..caret];
-        let context_match = if before.contains('@') {
+        let in_pill = |at: usize| composer.pills().any(|(r, _)| r.start <= at && at < r.end);
+        // The trigger nearer the caret wins; a `^` that triggers nothing (mid-word, or a model
+        // pill's own) leaves the `@` rule as it was.
+        let model_match = models
+            .then(|| opencode_kit::prompt::model_trigger(before))
+            .flatten()
+            .filter(|(at, _)| !in_pill(*at))
+            .map(|(_, q)| q.to_owned());
+        let context_match = if model_match.is_none() && before.contains('@') {
             mention_trigger(before, is_context_open)
-                .filter(|(at, _)| !composer.pills().any(|(r, _)| r.start <= *at && *at < r.end))
+                .filter(|(at, _)| !in_pill(*at))
                 .map(|(_, q)| q.to_owned())
         } else {
             None
@@ -309,7 +327,7 @@ pub fn suggest_input(host: &mut dyn SuggestionsHost, tx: &mut Tx) {
         } else {
             (None, None)
         };
-        (context_match, command, directory)
+        (context_match, model_match, command, directory)
     };
     // The `/` list offers the commands a plugin enables.
     if command.is_some() {
@@ -325,6 +343,7 @@ pub fn suggest_input(host: &mut dyn SuggestionsHost, tx: &mut Tx) {
         Event::Input {
             context: closed,
             context_open: open,
+            model: model_match.as_deref(),
             command: command.as_deref(),
             directory: directory.as_ref().map(|(command, query)| (command.as_str(), query.as_str())),
         },
@@ -447,7 +466,7 @@ pub fn suggest_mode(host: &mut dyn SuggestionsHost) {
         || (!shell
             && matches!(
                 state,
-                Popover::Context(_) | Popover::CommandInline(_) | Popover::CommandMenu(_) | Popover::Directory { .. }
+                Popover::Context(_) | Popover::Model(_) | Popover::CommandInline(_) | Popover::CommandMenu(_) | Popover::Directory { .. }
             ))
     {
         return;

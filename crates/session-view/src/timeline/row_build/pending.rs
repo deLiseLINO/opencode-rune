@@ -35,7 +35,7 @@ fn prompt_viewport<S: TimelineHost>(
     if fold_user
         && defer_badges
         && !crate::user_markdown::active_on(body)
-        && (!opencode_kit::mention::user_mentions(id).is_empty() || body.contains("ses_"))
+        && (!opencode_kit::mention::user_mentions(id).is_empty() || body.contains("ses_") || opencode_kit::mention::has_model_token(body))
     {
         0.0 // deferred to `user_bubble` against badge-expanded `shown`
     } else if fold_user && crate::fold::needs_viewport(body) {
@@ -91,6 +91,7 @@ fn can_memo_prompt<S: TimelineHost>(s: &S, id: &str, text: &str) -> bool {
         && model::user_comments(id).is_empty()
         && opencode_kit::mention::user_mentions(id).is_empty()
         && !text.contains("ses_")
+        && !opencode_kit::mention::has_model_token(text)
 }
 
 fn prompt_md_aux<S: TimelineHost>(s: &S, session: &str, row_key: &str, text: &str) -> (u64, bool) {
@@ -127,6 +128,9 @@ impl RowSpec {
             return None;
         }
         let text_cow = text.as_cow();
+        if opencode_kit::mention::has_model_token(&text_cow) {
+            return None;
+        }
         let (pf, needs_vp) = memo_prompt_fold(s, ctx, &t.session, id, &text_cow);
         let (md_aux, has_math) = prompt_md_aux(s, &t.session, &self.key, &text_cow);
         let (turn, more) = if ctx.assistive {

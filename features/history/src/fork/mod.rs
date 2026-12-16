@@ -152,6 +152,10 @@ pub trait ForkHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + ope
     fn mention_title(&self, _session_id: &str) -> Option<String> {
         None
     }
+    /// Catalog display name for a `^subagent[<provider>/<model-id>]` tag when restoring a prompt draft.
+    fn model_title(&self, _value: &str) -> Option<String> {
+        None
+    }
     /// Resolves a skill name or id to its canonical skill id when restoring `@skill` pills.
     fn resolve_skill_id(&self, _name_or_id: &str) -> Option<&str> {
         None
@@ -243,7 +247,13 @@ pub fn fork_target(host: &mut dyn ForkHost, session: &str, target: Target, tx: &
             };
             let draft = {
                 let h: &dyn ForkHost = host;
-                draft_from_message_with(&message_id, &body, |sid| h.mention_title(sid), |val| h.resolve_skill_id(val).map(str::to_owned))
+                draft_from_message_with(
+                    &message_id,
+                    &body,
+                    |sid| h.mention_title(sid),
+                    |v| h.model_title(v),
+                    |val| h.resolve_skill_id(val).map(str::to_owned),
+                )
             };
             Boundary::Before { message: message_id, draft }
         }

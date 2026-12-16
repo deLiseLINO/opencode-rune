@@ -367,12 +367,33 @@ pub fn is_composer_file(file: &Value) -> bool {
     file["mime"].as_str().is_some_and(crate::model::Attachment::is_inline_media)
 }
 
-/// The text the queue shows and an edit loads (`queuedPromptText`).
+/// The text the queue shows and an edit loads (`queuedPromptText`). Prompts with `^subagent[...]`
+/// tokens return their typed words with tokens intact so model pills restore with exact IDs.
 pub fn queued_text(payload: &Value) -> String {
+    model_typed(payload).map_or_else(|| queued_display(payload), |(typed, _)| typed).to_owned()
+}
+
+fn queued_display(payload: &Value) -> &str {
     match payload["metadata"]["displayText"].as_str().filter(|t| !t.is_empty()) {
-        Some(t) => t.to_owned(),
-        None => payload["text"].as_str().unwrap_or_default().to_owned(),
+        Some(t) => t,
+        None => payload["text"].as_str().unwrap_or_default(),
     }
+}
+
+/// The words typed into a queued prompt whose `text` holds `^subagent[...]` tokens: `text`
+/// without the quotes, `Attached file:` lines and notes [`crate::quote::model_text`] added, and
+/// the comments it added them from. None for other prompts.
+fn model_typed(payload: &Value) -> Option<(&str, Vec<crate::quote::PromptComment>)> {
+    let text = payload["text"].as_str()?;
+    if crate::mention::model_tokens(text).is_empty() {
+        return None;
+    }
+    let metadata = &payload["metadata"];
+    let (_, comments) = crate::quote::parse_metadata(metadata)?;
+    let refs: Vec<String> =
+        crate::mention::path_attachments(metadata).unwrap_or_default().iter().map(crate::prompt::format_attachment_reference).collect();
+    let typed = crate::quote::typed_text(text, &refs, &comments, false)?;
+    Some((typed, comments))
 }
 
 fn listed<'a>(v: &'a Value, key: &str) -> &'a [Value] {
@@ -385,10 +406,10 @@ fn listed<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 /// appended to the original's model-visible text survive.
 pub fn edited_admission(_session: &str, payload: &Value, prompt: &Prompt) -> Value {
     let request = prompt.body();
-    let text = prompt.display_text.clone().unwrap_or_else(|| prompt.text.clone());
-    let display = queued_text(payload);
-    let original = payload["text"].as_str().unwrap_or_default();
-    let notes = if !display.is_empty() && original.starts_with(&display) { &original[display.len()..] } else { "" };
+    let shown = prompt.display_text.as_deref().unwrap_or(&prompt.text);
+    // Mention offsets count over the words as sent: with `^subagent[...]` tokens, not the names
+    // `displayText` shows in their place.
+    let text = if crate::mention::model_tokens(&prompt.text).is_empty() { shown } else { &prompt.text };
     let mention = |m: &Value| -> Option<Value> {
         let t = m["text"].as_str()?;
         let at = text.find(t)?;
@@ -437,14 +458,25 @@ pub fn edited_admission(_session: &str, payload: &Value, prompt: &Prompt) -> Val
         }))
         .collect();
     let mut metadata = payload["metadata"].as_object().cloned().unwrap_or_else(Map::new);
-    // Presentation metadata reads only with a comments list; when the editor showed the notes as
-    // text, the edit owns them and the comments go.
-    metadata.insert("comments".into(), if notes.is_empty() { json!([]) } else { payload["metadata"]["comments"].clone() });
-    metadata.insert("displayText".into(), text.clone().into());
+    let body = request["text"].as_str().unwrap_or_default();
+    let (full, comments) = match model_typed(payload) {
+        // Loaded only typed words, so original quotes and notes still wrap the edited prompt.
+        Some((_, comments)) => (crate::quote::model_text(body, &comments), payload["metadata"]["comments"].clone()),
+        None => {
+            // Presentation metadata reads only with a comments list; when the editor showed notes
+            // as text, the edit owns them and the comments go.
+            let display = queued_display(payload);
+            let original = payload["text"].as_str().unwrap_or_default();
+            let notes = if display.is_empty() { "" } else { original.strip_prefix(display).unwrap_or_default() };
+            (format!("{body}{notes}"), if notes.is_empty() { json!([]) } else { payload["metadata"]["comments"].clone() })
+        }
+    };
+    metadata.insert("comments".into(), comments);
+    metadata.insert("displayText".into(), shown.into());
     metadata.insert("attachments".into(), prompt.attachments.iter().map(crate::prompt::PathAttachment::json).collect());
     // `sessionID` is passed in the URL path only (`packages/protocol/src/groups/session.ts`).
     json!({
-        "text": format!("{}{notes}", request["text"].as_str().unwrap_or_default()),
+        "text": full,
         "files": files,
         "agents": agents,
         "skills": skills,

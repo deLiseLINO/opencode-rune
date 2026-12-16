@@ -226,6 +226,8 @@ impl Pickers {
     /// active model, and locale input matches; otherwise builds via `build` and caches the result.
     pub(crate) fn cached_model_items(
         &self,
+        query: &str,
+        provider_filter: Option<&str>,
         current_provider: &str,
         current_id: &str,
         build: impl FnOnce() -> Vec<Item>,
@@ -234,12 +236,11 @@ impl Pickers {
         let cat = &*self.catalog;
         let state = &*self.state;
         let stamp = ModelItemsStamp::capture(self, cat, state);
-        let provider_filter = state.provider_filter.as_deref();
-        if let Some(hit) = state.items_cache.get(&stamp, &state.search.text, provider_filter, current_provider, current_id) {
+        if let Some(hit) = state.items_cache.get(&stamp, query, provider_filter, current_provider, current_id) {
             return hit;
         }
         let built = PickerItems::from_vec(build());
-        state.items_cache.store(stamp, &state.search.text, provider_filter, current_provider, current_id, built.clone());
+        state.items_cache.store(stamp, query, provider_filter, current_provider, current_id, built.clone());
         built
     }
 

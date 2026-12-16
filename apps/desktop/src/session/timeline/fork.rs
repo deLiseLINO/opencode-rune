@@ -60,6 +60,10 @@ impl ForkHost for App {
         App::mention_title(self, session_id)
     }
 
+    fn model_title(&self, value: &str) -> Option<String> {
+        self.composer_ext.pickers.catalog_model_name(value)
+    }
+
     fn resolve_skill_id(&self, name_or_id: &str) -> Option<&str> {
         let server = crate::servers::runtime::active(self);
         self.kernel.slots.get(&crate::mentions::MENTIONS).skills(server).iter().find(|sk| sk.id == name_or_id || sk.name == name_or_id).map(|sk| sk.id.as_str())

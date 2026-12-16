@@ -178,19 +178,21 @@ pub trait PickerHost: ComposerHost {
         (agent, model)
     }
 
+    fn model_items_matching(&self, query: &str, provider: Option<&str>) -> PickerItems {
+        let current = self.selection().model;
+        let pk = self.pickers();
+        pk.cached_model_items(query, provider, &current.provider, &current.id, || models::model_items(pk, query, provider, &current.key()))
+    }
+
     fn picker_items_for(&self, kind: Kind) -> PickerItems {
-        let selection = self.selection();
         let pk = self.pickers();
         match kind {
-            Kind::Model => pk.cached_model_items(
-                &selection.model.provider,
-                &selection.model.id,
-                || models::model_items(pk, &selection.model.key()),
-            ),
+            Kind::Model => self.model_items_matching(&pk.search.text, pk.provider_filter.as_deref()),
             Kind::Agent => PickerItems::from_vec(
                 pk.catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect(),
             ),
             Kind::Effort => {
+                let selection = self.selection();
                 let variants = pk.catalog.models.iter().find(|m| m.id() == selection.model.id && m.provider() == selection.model.provider);
                 PickerItems::from_vec(
                     std::iter::once(Item::new("default", opencode_i18n::t!("common.default")))
@@ -199,7 +201,7 @@ pub trait PickerHost: ComposerHost {
                 )
             }
             Kind::Speed => PickerItems::from_vec(
-                super::presets::ordered_speeds(&pk.speeds_for(&selection.model.key()))
+                super::presets::ordered_speeds(&pk.speeds_for(&self.selection().model.key()))
                     .into_iter()
                     .map(|sp| match sp {
                         None => Item::new("standard", opencode_i18n::t!("composer.speed.standard")),

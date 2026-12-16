@@ -148,18 +148,46 @@ pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
                 }
             }
             pills.sort_by_key(|(r, _)| r.start);
+            let (text, pills) = model_pills(text, pills, |v| host.model_title(v));
             Draft { caret: text.len(), entry: Entry { text, pills }, files, paths, ..Default::default() }
         }
         None => {
             let files = model::user_files(id);
             let files = if files.is_empty() { item.files.clone() } else { files.to_vec() };
             let paths = opencode_kit::mention::user_path_attachments(id).to_vec();
-            Draft { caret: item.text.len(), entry: Entry { text: item.text.clone(), pills: Vec::new() }, files, paths, ..Default::default() }
+            let (text, pills) = model_pills(item.text.clone(), Vec::new(), |v| host.model_title(v));
+            Draft { caret: text.len(), entry: Entry { text, pills }, files, paths, ..Default::default() }
         }
     };
     let event = Event::EditStart { id: id.to_owned(), reverted: host.has_staged_revert(session), draft: composer_draft(host), loaded };
     super::step_queue(host, session, event);
     host.queue_ops().get(session).and_then(|q| q.editing()) == Some(id)
+}
+
+/// `text` with its `^subagent[...]` tokens back as `model:` pills showing their catalog or fallback
+/// names, and `pills` (byte ranges of `text`) moved to match. A token inside another pill stays text.
+fn model_pills(
+    mut text: String,
+    mut pills: Vec<(std::ops::Range<usize>, String)>,
+    model_title: impl Fn(&str) -> Option<String>,
+) -> (String, Vec<(std::ops::Range<usize>, String)>) {
+    let tokens: Vec<(std::ops::Range<usize>, String)> = opencode_kit::mention::model_tokens(&text)
+        .into_iter()
+        .filter(|(t, _)| !pills.iter().any(|(r, _)| r.start < t.end && t.start < r.end))
+        .map(|(t, value)| (t, value.to_owned()))
+        .collect();
+    // Last first, so each replacement moves only what's after it, the pills already made included.
+    for (t, value) in tokens.into_iter().rev() {
+        let label = model_title(&value).map_or_else(|| opencode_kit::mention::model_label(&value), |n| format!("^{n}"));
+        let moved = |at: usize| if at >= t.end { at - t.end + t.start + label.len() } else { at };
+        for (r, _) in &mut pills {
+            *r = moved(r.start)..moved(r.end);
+        }
+        text.replace_range(t.clone(), &label);
+        pills.push((t.start..t.start + label.len(), format!("model:{value}")));
+    }
+    pills.sort_by_key(|(r, _)| r.start);
+    (text, pills)
 }
 
 /// Mod+Up: the first queued prompt goes into the composer.

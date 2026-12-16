@@ -385,6 +385,9 @@ impl session_view::TimelineHost for App {
     fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
         self.composer_ext.pickers.model_name(model)
     }
+    fn catalog_model_name(&self, value: &str) -> Option<String> {
+        self.composer_ext.pickers.catalog_model_name(value)
+    }
     fn model_speed_switch(
         &self,
         model: &opencode_kit::model::ModelRef,

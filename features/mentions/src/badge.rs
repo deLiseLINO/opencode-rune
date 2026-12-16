@@ -106,10 +106,11 @@ pub fn open_mentioned(host: &mut dyn MentionsHost, id: &str, tx: &mut Tx) {
     host.open_session(id, tx);
 }
 
-/// Message `id`'s rendered bubble text, borrowing `body` when it holds no mentions or session IDs.
+/// Message `id`'s rendered bubble text, borrowing `body` when it holds no mentions, session IDs
+/// or model tags.
 pub fn bubble_text<'a>(host: &dyn MentionsHost, id: &str, body: &'a str) -> Cow<'a, str> {
-    if !body.contains('@') && !body.contains("ses_") {
+    if !body.contains('@') && !body.contains("ses_") && !mention::has_model_token(body) {
         return Cow::Borrowed(body);
     }
-    Cow::Owned(bubble(body, &mention::user_mentions(id), |sid| mention_title(host, sid)).0)
+    Cow::Owned(mention::mention_bubble_with(body, &mention::user_mentions(id), |sid| mention_title(host, sid), |v| host.model_title(v)).0)
 }

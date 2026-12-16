@@ -42,7 +42,8 @@ pub struct Wire {
     /// Inline `@` mentions targeting attached prompt media (keyed by attachment key, `opencode#68157`).
     pub attachment_mentions: HashMap<String, Vec<Mention>>,
     /// The badges a local echo of `text` shows until the server's copy lands, as bytes of
-    /// `text`. Session mentions aren't here: the bubble finds their `@session:` tokens itself.
+    /// `text`. Session and model mentions aren't here: the bubble finds their `@session:` and
+    /// `^subagent[...]` tokens itself.
     pub marks: Vec<UserMention>,
 }
 
@@ -55,8 +56,8 @@ pub fn inside_trimmed<'a, S>(text: &str, pills: &'a [(Range<usize>, S)]) -> (usi
 }
 
 /// The prompt for `text` (trimmed) and its pills (byte range, id). Session pills become
-/// `@session:<id>`, moving the mentions after them; offsets count UTF-16 units. File paths
-/// resolve against `directory`.
+/// `@session:<id>` and model pills `^subagent[<provider>/<model>]`, moving the mentions after
+/// them; offsets count UTF-16 units. File paths resolve against `directory`.
 #[inline]
 pub fn wire<S: AsRef<str>>(text: &str, pills: &[(Range<usize>, S)], directory: &str, skill_name: impl Fn(&str) -> String) -> Wire {
     wire_with(text, pills, directory, skill_name, |_| false)
@@ -109,12 +110,14 @@ fn wire_resolved_inner(
         let (kind, value) = id.split_once(':').unwrap_or(("", id));
         let content = match kind {
             "session" if session_id_ok(value) => format!("@session:{value}"),
+            "model" => opencode_kit::mention::model_token(value).unwrap_or_else(|| shown.to_owned()),
             _ => shown.to_owned(),
         };
         let start = utf16(&out.text);
         let at_byte = out.text.len();
         out.text.push_str(&content);
         if kind != "session"
+            && kind != "model"
             && let Some(mut k) = super::badge::kind_for(id, shown)
         {
             if kind == "attachment"
@@ -149,8 +152,8 @@ fn wire_resolved_inner(
                     out.attachment_mentions.entry(value.to_owned()).or_default().push(m);
                 }
             }
-            // Session mentions are already encoded inline as `@session:<id>` in `out.text` above.
-            "session" => {}
+            // Session and model mentions are already encoded inline in `out.text` above.
+            "session" | "model" => {}
             // Official decodes a closed `ContentPart` schema union and leaves non-matching parts
             // as plain text in `text` (`packages/app/src/composer/request.ts:126-154`); log any
             // unrecognized pill kind here so a malformed/unprefixed pill never vanishes silently.

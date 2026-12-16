@@ -154,6 +154,8 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn sync_composer_shell(&mut self, _shell: bool) {}
     /// Takes all staged quote comments from the composer on admission.
     fn take_composer_comments(&mut self) -> Vec<PromptComment> { Vec::new() }
+    /// Resolves a model tag's `<provider>/<model-id>` to its catalog display name, when known.
+    fn model_title(&self, _value: &str) -> Option<String> { None }
     /// Clears pending code/diff line comments for `session` on admission.
     fn clear_line_comments(&mut self, _session: &str) {}
     /// Whether the active composer currently holds `session`'s draft.

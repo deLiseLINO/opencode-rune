@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{self, Delivery};
 
+/// Returns the byte offset of `^` and the query after it when the word before the caret starts
+/// with `^` and is nearer than any `@`. Leaves `x^2` and `@` mentions alone.
+pub fn model_trigger(before: &str) -> Option<(usize, &str)> {
+    let at = before.rfind(['^', '@'])?;
+    let query = before[at..].strip_prefix('^')?;
+    if before[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) || query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((at, query))
+}
+
 /// A prompt to send. With `id` (see [`message_id`]) the server's user message takes that id,
 /// so a local copy shown before the server's arrives is replaced rather than doubled.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
