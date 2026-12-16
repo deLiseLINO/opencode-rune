@@ -52,6 +52,7 @@ impl Icons {
         let variant = chosen_color(p.color).unwrap_or(8);
         let chosen = (variant < 8).then_some(variant);
         let image = self.found(&p);
+        let plain = image.as_ref().is_some_and(|shown| shown.frameless(pal));
         let (art, src) = match &image {
             Some(Shown::Tile(i, src)) if src.width() > 0 && src.height() > 0 => (Art::Tile(i.id()), Some(src)),
             Some(Shown::Mark(i, src)) if src.width() > 0 && src.height() > 0 => (Art::Mark(i.id()), Some(src)),
@@ -72,8 +73,13 @@ impl Icons {
                 let buf = Buf::from_rgba8(adapted.as_ref().unwrap_or(s)).resize(side, side).to_rgba8();
                 (buf, side, (size - side) / 2)
             });
-            let logo_ref = logo_buf.as_ref().map(|(b, side, off)| (b.as_slice(), *side, *off));
-            let mut rgba = keycap::unread_rgba(pal, chosen, logo_ref, mark, PT, size);
+            let mut rgba = match logo_buf {
+                Some((buf, _, _)) if plain => buf,
+                logo => {
+                    let logo_ref = logo.as_ref().map(|(b, side, off)| (b.as_slice(), *side, *off));
+                    keycap::unread_rgba(pal, chosen, logo_ref, mark, PT, size)
+                }
+            };
             for (i, p) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let dx = PT - (i as u32 % size) as f32 * PT / size as f32 - 0.5 * PT / size as f32;
                 let dy = (i as u32 / size) as f32 * PT / size as f32 + 0.5 * PT / size as f32;
@@ -82,6 +88,9 @@ impl Icons {
             pixels.set(size, size, rgba);
             pixels
         });
+        if plain {
+            return el().size(PT, PT).pixels_fit(face, SurfaceFit::Fill);
+        }
         // Keep the face's usual outer-edge coverage (`Icons::mark` and `Icons::found_view`).
         // The unread mask changes the top-right corner, not the other three corners.
         let mut tile = el().size(PT, PT).radius(PT * styles::RADIUS).pixels_fit(face, SurfaceFit::Fill);

@@ -20,6 +20,7 @@ mod find;
 mod finish;
 mod funky;
 mod keycap;
+mod plain;
 mod retro;
 mod sprites;
 mod pixels;
@@ -475,6 +476,9 @@ impl Icons {
         let shown = self.found(project)?;
         if let Some(num) = held {
             return Some(keycap::shortcut(pal, num, size_pt));
+        }
+        if let Some(icon) = self.plain_icon(pal, &shown, size_pt) {
+            return Some(icon);
         }
         let img_el = |img: Image, fit: SurfaceFit| el().key("image").pixels_fit(img.pixels(), fit);
         let body = match shown {
