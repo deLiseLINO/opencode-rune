@@ -85,6 +85,8 @@ fn group(item: &Item) -> u8 {
         Kind::Reference => 4,
         Kind::File if item.recent => 6,
         Kind::File => 7,
+        // Never in the `@` list; the `^` list holds only models.
+        Kind::Model => 8,
     }
 }
 

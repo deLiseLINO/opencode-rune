@@ -148,18 +148,25 @@ fn remap_ranges(ranges: &mut Vec<Range<usize>>, edits: &[(Range<usize>, usize)])
 }
 
 /// Collects non-interactive recorded `@` mention byte ranges (painted via `Highlight`, never as
-/// fake focusable links) and, when `rewrite_sessions` holds, rewrites `@session:ses_<id>` tokens
-/// outside code/links into clickable session links.
+/// fake focusable links) and, when `rewrite_tokens` holds, rewrites `@session:ses_<id>` tokens
+/// outside code/links into clickable session links and `^subagent[<provider>/<model-id>]` tags
+/// into `^<model name>`, painted as a chip like a mention.
 struct PreparedMentions {
     ranges: Vec<Range<usize>>,
     rewritten: Option<String>,
     tips: Vec<(String, String)>,
 }
 
-fn prepare_mentions<S: TimelineHost>(s: &S, id: &str, body: &str, rewrite_sessions: bool) -> PreparedMentions {
+enum Token<'a> {
+    Session(&'a str),
+    Model(&'a str),
+}
+
+fn prepare_mentions<S: TimelineHost>(s: &S, id: &str, body: &str, rewrite_tokens: bool) -> PreparedMentions {
     let mentions = mention::user_mentions(id);
-    let has_session_tok = rewrite_sessions && body.contains("@session:ses_");
-    if mentions.is_empty() && !has_session_tok {
+    let has_session_tok = rewrite_tokens && body.contains("@session:ses_");
+    let has_model_tok = rewrite_tokens && mention::has_model_token(body);
+    if mentions.is_empty() && !has_session_tok && !has_model_tok {
         return PreparedMentions { ranges: Vec::new(), rewritten: None, tips: Vec::new() };
     }
     let protected = protected_spans(body);
@@ -168,49 +175,68 @@ fn prepare_mentions<S: TimelineHost>(s: &S, id: &str, body: &str, rewrite_sessio
         .filter(|m| !overlaps(&m.range))
         .map(|m| m.range.clone())
         .collect();
-    if !has_session_tok {
+    if !has_session_tok && !has_model_tok {
         return PreparedMentions { ranges, rewritten: None, tips: Vec::new() };
     }
-    let mut session_toks: Vec<(Range<usize>, &str)> = mention::session_tokens(body)
-        .into_iter()
-        .filter(|(r, _)| !overlaps(r))
-        .collect();
-    if session_toks.is_empty() {
+    let mut toks: Vec<(Range<usize>, Token<'_>)> = Vec::new();
+    if has_session_tok {
+        toks.extend(mention::session_tokens(body).into_iter().map(|(r, sid)| (r, Token::Session(sid))));
+    }
+    if has_model_tok {
+        toks.extend(mention::model_tokens(body).into_iter().map(|(r, value)| (r, Token::Model(value))));
+    }
+    toks.retain(|(r, _)| !overlaps(r));
+    if toks.is_empty() {
         return PreparedMentions { ranges, rewritten: None, tips: Vec::new() };
     }
     // Tokens never overlap, so starts are unique and the unstable sort is exact.
-    session_toks.sort_unstable_by_key(|(r, _)| r.start);
+    toks.sort_unstable_by_key(|(r, _)| r.start);
 
     let mut out = String::with_capacity(body.len() + 32);
-    let mut tips = Vec::with_capacity(session_toks.len());
-    let mut edits = Vec::with_capacity(session_toks.len());
+    let mut tips = Vec::new();
+    let mut edits = Vec::with_capacity(toks.len());
+    let mut model_chips = Vec::new();
     let mut at = 0usize;
-    for (r, sid) in session_toks {
+    for (r, tok) in toks {
         if r.start < at {
             continue;
         }
         out.push_str(&body[at..r.start]);
         let before = out.len();
-        let info = s.session_ref(sid);
-        let title = info
-            .as_ref()
-            .map(|i| i.title.as_str())
-            .filter(|t| !t.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| s.session_title(sid));
-        let shown = title.as_deref().unwrap_or_else(|| short_session_id(sid));
-        let url = session_link(sid);
-        out.push_str("[@");
-        crate::session_chips::escape_into(&mut out, shown);
-        out.push_str("](");
-        out.push_str(&url);
-        out.push(')');
-        tips.push((url, crate::user_parts::session_tip(sid, title.as_deref())));
+        match tok {
+            Token::Session(sid) => {
+                let info = s.session_ref(sid);
+                let title = info
+                    .as_ref()
+                    .map(|i| i.title.as_str())
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| s.session_title(sid));
+                let shown = title.as_deref().unwrap_or_else(|| short_session_id(sid));
+                let url = session_link(sid);
+                out.push_str("[@");
+                crate::session_chips::escape_into(&mut out, shown);
+                out.push_str("](");
+                out.push_str(&url);
+                out.push(')');
+                tips.push((url, crate::user_parts::session_tip(sid, title.as_deref())));
+            }
+            Token::Model(value) => {
+                let label = s.catalog_model_name(value).map_or_else(|| mention::model_label(value), |n| format!("^{n}"));
+                crate::session_chips::escape_into(&mut out, &label);
+                model_chips.push(before..out.len());
+            }
+        }
         edits.push((r.clone(), out.len() - before));
         at = r.end;
     }
     out.push_str(&body[at..]);
     remap_ranges(&mut ranges, &edits);
+    // Model chips already sit in `out`'s bytes; they go in by start, as the highlights expect.
+    if !model_chips.is_empty() {
+        ranges.extend(model_chips);
+        ranges.sort_unstable_by_key(|r| r.start);
+    }
     PreparedMentions { ranges, rewritten: Some(out), tips }
 }
 

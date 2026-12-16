@@ -369,6 +369,10 @@ impl QueueHost for App {
         }
     }
 
+    fn model_title(&self, value: &str) -> Option<String> {
+        self.composer_ext.pickers.catalog_model_name(value)
+    }
+
     fn edit_wire(&self) -> EditWire {
         let wire = self.mention_wire();
         EditWire {

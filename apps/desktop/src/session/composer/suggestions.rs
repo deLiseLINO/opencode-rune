@@ -75,6 +75,10 @@ impl SuggestionsHost for App {
             .collect()
     }
 
+    fn model_suggestion_ids(&self, query: &str) -> Vec<String> {
+        crate::mentions::MentionsHost::model_items(self, query).into_iter().map(|i| i.key).collect()
+    }
+
     fn slash_suggestion_ids(&self) -> Vec<String> {
         self.slash_items().into_iter().map(|c| c.id).collect()
     }

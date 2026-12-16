@@ -221,7 +221,7 @@ fn quoted_text(id: &str, text: String, metadata: &Value) -> (String, bool) {
     if comments.is_empty() && refs.is_empty() {
         return (text, true);
     }
-    let refs: Vec<String> = refs.iter().map(|r| format!("Attached file: `{}`", r.path)).collect();
+    let refs: Vec<String> = refs.iter().map(crate::prompt::format_attachment_reference).collect();
     let typed = [false, true]
         .into_iter()
         .find_map(|legacy| crate::quote::typed_text(&text, &refs, &comments, legacy))

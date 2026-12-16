@@ -208,8 +208,37 @@ impl MentionsHost for App {
         self.kernel.slots.get(&crate::suggestions::SUGGEST).state.context().map(|l| l.query.as_str())
     }
 
+    fn model_query(&self) -> Option<&str> {
+        self.kernel.slots.get(&crate::suggestions::SUGGEST).state.model().map(|l| l.query.as_str())
+    }
+
     fn mention_active(&self) -> Option<&str> {
-        self.kernel.slots.get(&crate::suggestions::SUGGEST).state.context().and_then(|l| l.active.id())
+        let state = &self.kernel.slots.get(&crate::suggestions::SUGGEST).state;
+        state.context().or_else(|| state.model()).and_then(|l| l.active.id())
+    }
+
+    fn model_items(&self, query: &str) -> Vec<Item> {
+        use session_view::pickers::PickerHost;
+
+        let pickers = &self.composer_ext.pickers;
+        self.model_items_matching(query, None).iter().filter_map(|row| {
+            let model = pickers.catalog.models.find_key(&row.key)?;
+            let value = format!("{}/{}", model.provider(), model.id());
+            if !opencode_kit::mention::model_value_ok(&value) { return None; }
+            let description = if model.group.is_empty() { model.provider() } else { &model.group };
+            Some(Item {
+                key: format!("model:{value}"),
+                kind: Kind::Model,
+                content: format!("^{}", row.label),
+                label: row.label.clone(),
+                description: description.to_owned(),
+                recent: false,
+            })
+        }).collect()
+    }
+
+    fn model_title(&self, value: &str) -> Option<String> {
+        self.composer_ext.pickers.catalog_model_name(value)
     }
 
     fn refresh_suggestions(&mut self, tx: &mut Tx) {

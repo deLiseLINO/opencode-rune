@@ -34,7 +34,7 @@ pub static COMMENT: Icon = Icon {
 // ---------------------------------------------------------------------------------------------
 // Mention badges
 
-/// Leading glyph distinguishing each `@` mention kind inside the calm neutral whisper chip.
+/// Leading glyph distinguishing each `@` (and `^` model) mention kind inside the calm neutral whisper chip.
 pub fn mention_glyph(kind: MentionKind) -> &'static Icon {
     use rune_theme_opencode::icons as ic;
     match kind {
@@ -44,6 +44,7 @@ pub fn mention_glyph(kind: MentionKind) -> &'static Icon {
         MentionKind::Directory => &ic::FOLDER,
         MentionKind::Skill => &ic::POST_SKILL,
         MentionKind::Session => &SESSION,
+        MentionKind::Model => &ic::MODELS,
     }
 }
 
@@ -123,18 +124,20 @@ pub type BubbleBadges = (
 );
 
 /// Single-pass ASCII pre-scan of `body` for the exact byte triggers that can produce a mention
-/// badge (`@`, `ses_`) or a plain URL link (`http://`, `https://`).
+/// badge (`@`, `^`, `ses_`) or a plain URL link (`http://`, `https://`).
 ///
 /// Every recorded mention in `opencode_kit::mention::recorded_mentions` requires its slice to
-/// start with `'@'`, `@session:ses_` and `plain_session_ids` require `"ses_"`, and
-/// `crate::tools::plain::urls` requires `"http://"` or `"https://"`. Because all trigger bytes
-/// are ASCII (`< 0x80`), they never appear inside multi-byte UTF-8 sequences.
-fn scan_body_triggers(body: &str) -> (bool, bool, bool) {
+/// start with `'@'` (or `'^'` for model echoes), `^subagent[...]` starts with `'^'`,
+/// `@session:ses_` and `plain_session_ids` require `"ses_"`, and `crate::tools::plain::urls`
+/// requires `"http://"` or `"https://"`. Because all trigger bytes are ASCII (`< 0x80`), they
+/// never appear inside multi-byte UTF-8 sequences.
+fn scan_body_triggers(body: &str) -> (bool, bool, bool, bool) {
     let b = body.as_bytes();
-    let (mut has_at, mut has_ses, mut has_url) = (false, false, false);
+    let (mut has_at, mut has_caret, mut has_ses, mut has_url) = (false, false, false, false);
     for (i, &byte) in b.iter().enumerate() {
         match byte {
             b'@' => has_at = true,
+            b'^' => has_caret = true,
             b'_' if !has_ses && i >= 3 && &b[i - 3..i] == b"ses" => has_ses = true,
             b':' if !has_url
                 && b.get(i + 1..i + 3) == Some(b"//")
@@ -144,11 +147,11 @@ fn scan_body_triggers(body: &str) -> (bool, bool, bool) {
             }
             _ => {}
         }
-        if has_at && has_ses && has_url {
+        if has_at && has_caret && has_ses && has_url {
             break;
         }
     }
-    (has_at, has_ses, has_url)
+    (has_at, has_caret, has_ses, has_url)
 }
 
 /// Message `id`'s bubble text, mention badges, and linkified plain URLs: pills styled by kind (a
@@ -157,15 +160,15 @@ fn scan_body_triggers(body: &str) -> (bool, bool, bool) {
 /// URLs matching `packages/session-ui/src/message/message-content.tsx` `CurrentHighlightedText`
 /// and `packages/session-ui/src/components/message-part.css:195-213`), and LTR path ranges.
 pub fn bubble_badges<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str, ink: Color) -> BubbleBadges {
-    let (has_at, has_ses, has_url) = scan_body_triggers(body);
-    if !has_at && !has_ses && !has_url {
+    let (has_at, has_caret, has_ses, has_url) = scan_body_triggers(body);
+    if !has_at && !has_caret && !has_ses && !has_url {
         return (body.to_owned(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
-    let mentions = if has_at { Some(mention::user_mentions(id)) } else { None };
+    let mentions = if has_at || has_caret { Some(mention::user_mentions(id)) } else { None };
     let mentions_slice = mentions.as_deref().unwrap_or(&[]);
-    let (text, marks) = if !mentions_slice.is_empty() || has_ses {
+    let (text, marks) = if !mentions_slice.is_empty() || has_ses || has_caret {
         let title = |sid: &str| s.session_ref(sid).map(|r| r.title).filter(|t| !t.trim().is_empty()).or_else(|| s.session_title(sid));
-        bubble_marks(body, mentions_slice, title)
+        mention::bubble_marks_with(body, mentions_slice, title, |v| s.catalog_model_name(v))
     } else {
         (body.to_owned(), Vec::new())
     };

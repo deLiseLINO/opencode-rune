@@ -119,6 +119,7 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn apply_draft(&mut self, session: &str, draft: SavedDraft);
     fn exit_shell(&mut self) {}
     fn mention_title(&self, _session_id: &str) -> Option<String> { None }
+    fn model_title(&self, _value: &str) -> Option<String> { None }
     fn resolve_skill_id(&self, _name_or_id: &str) -> Option<&str> { None }
     fn stop_running_family(&mut self, _session: &str) -> Vec<String> { Vec::new() }
     fn restore_running(&mut self, _sessions: Vec<String>) {}
@@ -186,7 +187,13 @@ pub fn can_redo_session(host: &dyn RewindHost) -> bool {
 /// Builds the composer draft to restore from user message `(id, body)` using `host` for
 /// session-mention titles and skill ID resolution.
 pub fn draft_from_message(host: &dyn RewindHost, id: &str, body: &str) -> SavedDraft {
-    draft_from_message_with(id, body, |sid| host.mention_title(sid), |val| host.resolve_skill_id(val).map(str::to_owned))
+    draft_from_message_with(
+        id,
+        body,
+        |sid| host.mention_title(sid),
+        |v| host.model_title(v),
+        |val| host.resolve_skill_id(val).map(str::to_owned),
+    )
 }
 
 /// Pure builder for restoring a [`SavedDraft`] from user message `(id, body)`.
@@ -194,6 +201,7 @@ pub fn draft_from_message_with(
     id: &str,
     body: &str,
     mention_title: impl Fn(&str) -> Option<String>,
+    model_title: impl Fn(&str) -> Option<String>,
     resolve_skill_id: impl Fn(&str) -> Option<String>,
 ) -> SavedDraft {
     let paths = mention::user_path_attachments(id).to_vec();
@@ -204,7 +212,7 @@ pub fn draft_from_message_with(
             clean = head.strip_suffix('\n').unwrap_or(head);
         }
     }
-    let (shown, pills) = restore_pills(id, clean, mention_title, resolve_skill_id);
+    let (shown, pills) = restore_pills(id, clean, mention_title, model_title, resolve_skill_id);
     let caret = shown.len();
     SavedDraft {
         entry: Entry { text: shown, pills },
@@ -658,17 +666,20 @@ fn restore_pills(
     id: &str,
     body: &str,
     mention_title: impl Fn(&str) -> Option<String>,
+    model_title: impl Fn(&str) -> Option<String>,
     resolve_skill_id: impl Fn(&str) -> Option<String>,
 ) -> (String, Vec<(Range<usize>, String)>) {
     enum SpanKind<'b> {
         Recorded(MentionKind),
         Session(&'b str),
+        Model(&'b str),
     }
     let mentions = mention::user_mentions(id);
     let mut marks: Vec<(Range<usize>, SpanKind<'_>)> = session_view::user_parts::recorded_mentions(body, &mentions)
         .map(|m| (m.range.clone(), SpanKind::Recorded(m.kind)))
         .collect();
     marks.extend(mention::session_tokens(body).into_iter().map(|(r, sid)| (r, SpanKind::Session(sid))));
+    marks.extend(mention::model_tokens(body).into_iter().map(|(r, value)| (r, SpanKind::Model(value))));
     marks.sort_by_key(|(r, _)| r.start);
     let mut out = String::with_capacity(body.len());
     let mut pills = Vec::new();
@@ -688,6 +699,17 @@ fn restore_pills(
                 }
                 format!("session:{sid}")
             }
+            // A model tag comes back as the pill it was sent from: `^Name` over `model:<value>`.
+            SpanKind::Model(value) => {
+                match model_title(value) {
+                    Some(name) => {
+                        out.push('^');
+                        out.push_str(&name);
+                    }
+                    None => out.push_str(&mention::model_label(value)),
+                }
+                format!("model:{value}")
+            }
             SpanKind::Recorded(mk) => {
                 out.push_str(raw);
                 let val = raw.strip_prefix('@').unwrap_or(raw);
@@ -699,6 +721,12 @@ fn restore_pills(
                     }
                     MentionKind::File | MentionKind::Image | MentionKind::Directory => format!("file:{val}"),
                     MentionKind::Session => format!("session:{val}"),
+                    // A model pill's echo reads its name, not its `<provider>/<model-id>`, so
+                    // without its tag it stays text.
+                    MentionKind::Model => {
+                        at = r.end;
+                        continue;
+                    }
                 }
             }
         };

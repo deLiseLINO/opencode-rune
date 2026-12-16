@@ -46,7 +46,7 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
 ///
 /// With no search, each provider's shown models go newest first and the providers in Desktop's
 /// order (`select-dialog.tsx:85-98`, `:496`): its popular ones first, then the rest by name.
-pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
+pub(super) fn model_items(pk: &Pickers, query: &str, provider_filter: Option<&str>, current: &str) -> Vec<Item> {
     // Rows are grouped by the provider's id; the header says its name as sent.
     let item = |m: &Model, group: &str, heading: &str, note: bool| Item {
         key: m.key.to_string(), label: m.name.to_string(), group: group.to_owned(), heading: heading.to_owned(),
@@ -54,19 +54,18 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
         workspace: None,
     };
     let current = &pk.standard_key(current);
-    let provider_filter = pk.provider_filter.as_deref();
     let matches_provider = |m: &Model| provider_filter.is_none_or(|p| m.provider() == p);
-    let searching = !pk.search.text.trim().is_empty();
+    let searching = !query.trim().is_empty();
     let (favorites, recent, raw_groups) = if searching {
         let visible_hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
             .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m))
-            .filter_map(|m| score_model(&pk.search.text, m))
+            .filter_map(|m| score_model(query, m))
             .collect();
         let has_named_visible = visible_hits.iter().any(|(score, _)| search::named(*score));
         let hidden_hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
             .filter(|m| pk.discoverable_in_search(m) && matches_provider(m))
-            .filter(|m| !has_named_visible || search::score(&pk.search.text, &[m.name.as_ref(), m.id()]).is_some_and(search::named))
-            .filter_map(|m| score_model(&pk.search.text, m))
+            .filter(|m| !has_named_visible || search::score(query, &[m.name.as_ref(), m.id()]).is_some_and(search::named))
+            .filter_map(|m| score_model(query, m))
             .filter(|(score, _)| search::named(*score))
             .collect();
         let hits: Vec<(i64, &Model)> = if has_named_visible {
@@ -82,7 +81,7 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
             .map(|(seq, (score, m))| {
                 let tier = if pk.visible(m) {
                     if search::named(score) { 2 } else { 0 }
-                } else if is_exact_name_or_id(&pk.search.text, m) {
+                } else if is_exact_name_or_id(query, m) {
                     2
                 } else {
                     1

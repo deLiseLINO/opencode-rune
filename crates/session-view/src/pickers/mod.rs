@@ -550,6 +550,11 @@ impl Pickers {
         connected && cat.models.find_ref(&m.provider, &m.id).is_some()
     }
 
+    pub fn catalog_model_name(&self, value: &str) -> Option<String> {
+        let (provider, id) = value.split_once('/')?;
+        self.catalog.models.find_ref(provider, id).map(|m| m.name.to_string())
+    }
+
     /// Display label for `m` (`packages/app/src/composer/composer.tsx:72-78`): `"Select model"`
     /// when empty, its catalog name when available, `"<id> (unavailable)"` once the catalog has
     /// loaded without it, or a formatted fallback before the catalog loads.

@@ -1,6 +1,7 @@
 //! Where a user message's `@` mentions sit in its text: the `agents`, `skills` and `files`
 //! the server keeps with each a `mention {start, end, text}` in UTF-16 units, as byte ranges.
-//! Session mentions are `@session:<id>` in the text itself ([`session_tokens`]).
+//! Session mentions are `@session:<id>` in the text itself ([`session_tokens`]), model mentions
+//! `^subagent[<provider>/<model-id>]` ([`model_tokens`]).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -20,6 +21,8 @@ pub enum MentionKind {
     /// A file mention whose mime is `application/x-directory` (or a folder path ending in `/`).
     Directory,
     Session,
+    /// A `^` model tag: `^subagent[<provider>/<model-id>]` in the text ([`model_tokens`]).
+    Model,
 }
 
 /// Whether `s` ends in a known image file extension (ignoring any `?query` or `#fragment`).
@@ -315,7 +318,8 @@ pub fn session_tokens(text: &str) -> Vec<(Range<usize>, &str)> {
         let id_start = start + "@session:".len();
         let len = text[id_start + 4..].find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(text.len() - id_start - 4);
         let end = id_start + 4 + len;
-        let boundary = text[..start].chars().next_back().is_none_or(char::is_whitespace);
+        // Right after a `^subagent[...]` tag counts as apart too: the tag needs no space after it.
+        let boundary = text[..start].chars().next_back().is_none_or(char::is_whitespace) || ends_with_model_token(&text[..start]);
         if len > 0 && boundary {
             out.push((start..end, &text[id_start..end]));
         }
@@ -324,8 +328,73 @@ pub fn session_tokens(text: &str) -> Vec<(Range<usize>, &str)> {
     out
 }
 
+/// What opens a model tag in a prompt's text: `^subagent[<provider>/<model-id>]`.
+pub const MODEL_TAG: &str = "^subagent[";
+
+/// Whether `text` may hold a model tag ([`model_tokens`]).
+pub fn has_model_token(text: &str) -> bool {
+    text.contains(MODEL_TAG)
+}
+
+/// Whether `value` is a `<provider>/<model-id>` a model tag can carry: a provider without `/`, a
+/// model id that may hold more `/` and `:`, and no blanks, brackets or backticks anywhere.
+pub fn model_value_ok(value: &str) -> bool {
+    let Some((provider, id)) = value.split_once('/') else { return false };
+    !provider.is_empty()
+        && !id.is_empty()
+        && !id.ends_with('/')
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '[' | ']' | '(' | ')' | '{' | '}' | '<' | '>' | '`'))
+}
+
+/// The tag a prompt sends for model `value` (`<provider>/<model-id>`): `^subagent[<value>]`, or
+/// None when `value` isn't one ([`model_value_ok`]).
+pub fn model_token(value: &str) -> Option<String> {
+    model_value_ok(value).then(|| format!("{MODEL_TAG}{value}]"))
+}
+
+/// `^subagent[<provider>/<model-id>]` tags in `text`: each tag's bytes and its
+/// `<provider>/<model-id>`. Nothing has to sit apart from a tag; a lone `^` or a malformed tag
+/// stays text.
+pub fn model_tokens(text: &str) -> Vec<(Range<usize>, &str)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find(MODEL_TAG) {
+        let start = from + i;
+        let value_start = start + MODEL_TAG.len();
+        let rest = &text[value_start..];
+        let len = rest.find(|c: char| c == ']' || c == '[' || c.is_whitespace()).unwrap_or(rest.len());
+        let value = &rest[..len];
+        if rest[len..].starts_with(']') && model_value_ok(value) {
+            let end = value_start + len + 1;
+            out.push((start..end, value));
+            from = end;
+        } else {
+            from = start + 1;
+        }
+    }
+    out
+}
+
+/// Whether `text` ends in a whole model tag. A tag's value holds no `[`, so only the last
+/// `^subagent[` can open it.
+fn ends_with_model_token(text: &str) -> bool {
+    let Some(head) = text.strip_suffix(']') else { return false };
+    head.rfind(MODEL_TAG).is_some_and(|at| model_value_ok(&head[at + MODEL_TAG.len()..]))
+}
+
+/// Use the picker's fallback name for the last segment of a routed model ID.
+pub fn model_name(value: &str) -> String {
+    let last = value.rsplit('/').next().unwrap_or(value);
+    crate::model::ModelRef { id: last.to_owned(), ..Default::default() }.display()
+}
+
+/// Fallback pill text (`^Name`) when the model catalog has no entry for `value`.
+pub fn model_label(value: &str) -> String {
+    format!("^{}", model_name(value))
+}
+
 /// The kind of a composer pill by its id (`agent:`, `skill:`, `file:`, `attachment:`,
-/// `reference:`, `session:`).
+/// `reference:`, `session:`, `model:`).
 pub fn mention_kind_of(id: &str) -> Option<MentionKind> {
     let (prefix, val) = id.split_once(':')?;
     Some(match prefix {
@@ -336,6 +405,7 @@ pub fn mention_kind_of(id: &str) -> Option<MentionKind> {
         "file" | "attachment" => MentionKind::File,
         "reference" => MentionKind::Directory,
         "session" => MentionKind::Session,
+        "model" => MentionKind::Model,
         _ => return None,
     })
 }
@@ -514,16 +584,20 @@ pub fn plain_session_ids(src: &str) -> Vec<(Range<usize>, &str)> {
     out
 }
 
-/// The recorded mentions still on an `@` in `body`, minus any over an `@session:` token, and
-/// recorded session mentions once the text has tokens. Those come from a local echo of the
-/// text as typed (a session pill reading `@WORK`), so on the server's copy their offsets can
-/// land inside a token and cut it (p279); the token is the truth.
+/// Recorded mentions still matching their sigil (`@`, or `^` for model echoes) in `body`.
+/// Drops entries overlapping `@session:` or `^subagent[...]` tokens, and drops stale local echoes
+/// once the server text contains tokens of that kind (p279).
 pub fn recorded_mentions<'a>(body: &'a str, mentions: &'a [UserMention]) -> impl Iterator<Item = &'a UserMention> + 'a {
-    let tokens = session_tokens(body);
+    let sessions = session_tokens(body);
+    let models = model_tokens(body);
+    let (has_sessions, has_models) = (!sessions.is_empty(), !models.is_empty());
+    let mut tokens: Vec<Range<usize>> = sessions.into_iter().map(|(r, _)| r).collect();
+    tokens.extend(models.into_iter().map(|(r, _)| r));
     mentions.iter().filter(move |m| {
-        let stale = !tokens.is_empty() && m.kind == MentionKind::Session;
-        let cuts = tokens.iter().any(|(r, _)| m.range.start < r.end && r.start < m.range.end);
-        !stale && !cuts && body.get(m.range.clone()).is_some_and(|t| t.starts_with('@'))
+        let stale = (has_sessions && m.kind == MentionKind::Session) || (has_models && m.kind == MentionKind::Model);
+        let cuts = tokens.iter().any(|r| m.range.start < r.end && r.start < m.range.end);
+        let sigil = if m.kind == MentionKind::Model { '^' } else { '@' };
+        !stale && !cuts && body.get(m.range.clone()).is_some_and(|t| t.starts_with(sigil))
     })
 }
 
@@ -537,44 +611,78 @@ pub struct BubbleMark {
     pub title: Option<String>,
 }
 
-type RawMark<'a> = (usize, Range<usize>, MentionKind, Option<(&'a str, Option<String>)>);
+/// What one badge reads before it lands in the shown text.
+enum Shown<'a> {
+    /// The mention's own text, without its `@`.
+    Raw,
+    /// A session's title, or its short id while the title isn't known.
+    Session(&'a str, Option<String>),
+    /// A model tag's catalog name or [`model_name`] fallback; the badge glyph stands for `^`.
+    Model(&'a str, Option<String>),
+}
 
-/// A bubble's text and badges: the message's [`recorded_mentions`], and each `@session:<id>`
-/// token as one badge reading the session's title, or its short id when `title` (which names a
-/// session by id) doesn't know it.
+/// A bubble's text and badges: the message's [`recorded_mentions`], each `@session:<id>` token
+/// as one badge reading the session's title, or its short id when `title` (which names a session
+/// by id) doesn't know it, and each `^subagent[<provider>/<model-id>]` tag as one badge reading
+/// the model's name.
 pub fn bubble_marks(body: &str, mentions: &[UserMention], title: impl Fn(&str) -> Option<String>) -> (String, Vec<BubbleMark>) {
-    let mut marks: Vec<RawMark<'_>> = Vec::new();
+    bubble_marks_with(body, mentions, title, |_| None)
+}
+
+/// Like [`bubble_marks`], using `model_title` to resolve catalog display names for model tags.
+pub fn bubble_marks_with(
+    body: &str,
+    mentions: &[UserMention],
+    title: impl Fn(&str) -> Option<String>,
+    model_title: impl Fn(&str) -> Option<String>,
+) -> (String, Vec<BubbleMark>) {
+    let mut marks: Vec<(usize, Range<usize>, MentionKind, Shown<'_>)> = Vec::new();
     for m in recorded_mentions(body, mentions) {
         let seq = marks.len();
-        marks.push((seq, m.range.clone(), m.kind, None));
+        marks.push((seq, m.range.clone(), m.kind, Shown::Raw));
     }
     for (r, id) in session_tokens(body) {
         let seq = marks.len();
-        marks.push((seq, r, MentionKind::Session, Some((id, title(id).filter(|t| !t.trim().is_empty())))));
+        marks.push((seq, r, MentionKind::Session, Shown::Session(id, title(id).filter(|t| !t.trim().is_empty()))));
     }
     // A session id pasted as it is reads as its badge too, once its title is known.
     for (r, id) in plain_session_ids(body) {
         if let Some(t) = title(id).filter(|t| !t.trim().is_empty()) {
             let seq = marks.len();
-            marks.push((seq, r, MentionKind::Session, Some((id, Some(t)))));
+            marks.push((seq, r, MentionKind::Session, Shown::Session(id, Some(t))));
         }
+    }
+    for (r, value) in model_tokens(body) {
+        let seq = marks.len();
+        marks.push((seq, r, MentionKind::Model, Shown::Model(value, model_title(value).filter(|t| !t.trim().is_empty()))));
     }
     marks.sort_unstable_by_key(|(seq, r, _, _)| (r.start, *seq));
     let (mut out, mut ranges, mut at) = (String::with_capacity(body.len()), Vec::new(), 0);
-    for (_, r, kind, session) in marks {
+    for (_, r, kind, shown) in marks {
         if r.start < at {
             continue;
         }
         out.push_str(&body[at..r.start]);
         let start = out.len();
-        match &session {
-            Some((id, t)) => out.push_str(t.as_deref().unwrap_or_else(|| short_session_id(id))),
-            None => {
+        let (session, title) = match shown {
+            Shown::Raw => {
                 let raw = &body[r.clone()];
-                out.push_str(raw.strip_prefix('@').filter(|s| !s.is_empty()).unwrap_or(raw));
+                let sigil = if kind == MentionKind::Model { '^' } else { '@' };
+                out.push_str(raw.strip_prefix(sigil).filter(|s| !s.is_empty()).unwrap_or(raw));
+                (None, None)
             }
-        }
-        let (session, title) = session.map_or((None, None), |(id, t)| (Some(id.to_owned()), t));
+            Shown::Session(id, t) => {
+                out.push_str(t.as_deref().unwrap_or_else(|| short_session_id(id)));
+                (Some(id.to_owned()), t)
+            }
+            Shown::Model(value, name) => {
+                match name {
+                    Some(n) => out.push_str(&n),
+                    None => out.push_str(&model_name(value)),
+                }
+                (None, None)
+            }
+        };
         ranges.push(BubbleMark { range: start..out.len(), kind, session, title });
         at = r.end;
     }
@@ -588,3 +696,13 @@ pub fn mention_bubble(body: &str, mentions: &[UserMention], title: impl Fn(&str)
     (text, marks.into_iter().map(|m| (m.range, m.kind)).collect())
 }
 
+/// [`bubble_marks_with`] as the shown text and each badge's bytes and kind.
+pub fn mention_bubble_with(
+    body: &str,
+    mentions: &[UserMention],
+    title: impl Fn(&str) -> Option<String>,
+    model_title: impl Fn(&str) -> Option<String>,
+) -> (String, Vec<(Range<usize>, MentionKind)>) {
+    let (text, marks) = bubble_marks_with(body, mentions, title, model_title);
+    (text, marks.into_iter().map(|m| (m.range, m.kind)).collect())
+}

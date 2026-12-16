@@ -559,6 +559,7 @@ fn user_extras(w: &mut W, id: &str) {
             MentionKind::Directory => 3,
             MentionKind::Session => 4,
             MentionKind::Image => 5,
+            MentionKind::Model => 6,
         });
     }
     w.oi(super::user_created(id));
@@ -597,6 +598,7 @@ fn read_user_extras(r: &mut R<'_>, id: &str) -> Option<()> {
                 3 => MentionKind::Directory,
                 4 => MentionKind::Session,
                 5 => MentionKind::Image,
+                6 => MentionKind::Model,
                 _ => MentionKind::File,
             };
             Some(UserMention { range, kind })

@@ -5,6 +5,11 @@
 //! and `files` and session tokens (`composer/request.ts`, `prompt-parts.ts`). Whether the list
 //! is open, and its query and highlight, are owned by the host's suggestion machine; the server's
 //! searches for it are [`search`]'s.
+//!
+//! `^` at the start of a word is Rune's own (Desktop has none): the same popover lists the models
+//! a subagent can run on, from the host's catalog ([`MentionsHost::model_items`]), and picking one
+//! puts a `^Name` pill in the text. It starts no file or session search and doesn't change the
+//! session's model.
 
 #![forbid(unsafe_code)]
 
@@ -62,12 +67,14 @@ pub enum Kind {
     /// A project reference (`/api/reference`), mentioned as its folder.
     Reference,
     File,
+    /// A model for a subagent (`^`): `model:<provider>/<model>`.
+    Model,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     /// `kind:value`, also the pill's id: `skill:<id>`, `agent:<name>`, `session:<id>`,
-    /// `file:<path>`.
+    /// `file:<path>`, `model:<provider>/<model>`.
     pub key: String,
     pub kind: Kind,
     pub label: String,
@@ -160,8 +167,16 @@ pub trait MentionsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
 
     /// The open `@` context popover's query (`None` when closed).
     fn mention_query(&self) -> Option<&str>;
-    /// The highlighted row key in the open `@` context popover.
+    /// The open `^` model popover's query (`None` when closed).
+    fn model_query(&self) -> Option<&str> { None }
+    /// The highlighted row key in the open `@` context or `^` model popover.
     fn mention_active(&self) -> Option<&str>;
+    /// The `^` rows for `query`, in the order shown: `key` `model:<provider>/<model>`, `kind`
+    /// [`Kind::Model`], `label` the model's name, `description` its provider name (drawn at the
+    /// row's trailing edge), `content` `^<name>`, the pill's text.
+    fn model_items(&self, _query: &str) -> Vec<Item> { Vec::new() }
+    /// Catalog display name for a model tag's `<provider>/<model-id>` value, when known.
+    fn model_title(&self, _value: &str) -> Option<String> { None }
     /// Reconciles suggestion highlight and auto-close rules after mention search results land.
     fn refresh_suggestions(&mut self, tx: &mut Tx);
     /// Pointer moved over suggestion row `key`.
@@ -536,18 +551,22 @@ pub fn close_search(host: &mut dyn MentionsHost) {
     }
 }
 
-/// Routes a key event to the open `@` mentions popover; returns `false` when closed.
+/// Routes a key event to the open `@` or `^` popover; returns `false` when closed.
 pub fn key(host: &mut dyn MentionsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if host.mention_query().is_none() {
+    if host.mention_query().is_none() && host.model_query().is_none() {
         return false;
     }
     host.suggest_key(ev, tx)
 }
 
-/// The row's pill replaces the `@query` before the caret, with a space after it
-/// (`addMention`): from the last `@` before the caret that isn't a pill's, or at the caret
-/// when there's none.
+/// The row's pill replaces the `@query` before the caret, with a space after it (`addMention`),
+/// falling back to the caret when no `@` precedes it. A `^` model row replaces the active `^query`
+/// before the caret and is ignored if the query is no longer there.
 pub fn pick(host: &mut dyn MentionsHost, key: &str) {
+    if key.starts_with("model:") {
+        pick_model(host, key);
+        return;
+    }
     let Some(item) = index::mention_items(host)
         .into_iter()
         .find(|i| i.key == key)
@@ -571,5 +590,18 @@ pub fn pick(host: &mut dyn MentionsHost, key: &str) {
         composer.replace_with_pill(at..caret, item.key.clone(), &item.content);
         composer.insert(" ");
     }
+    host.on_mention_inserted(&item);
+}
+
+/// The list closes before the pick lands. Only replace a query still at the caret.
+fn pick_model(host: &mut dyn MentionsHost, key: &str) {
+    let composer = host.composer();
+    let caret = composer.focus.min(composer.text.len());
+    let Some((at, query)) = opencode_kit::prompt::model_trigger(&composer.text[..caret]) else { return };
+    if composer.pills().any(|(r, _)| r.contains(&at)) { return; }
+    let Some(item) = host.model_items(query).into_iter().find(|i| i.key == key) else { return };
+    let composer = host.composer_mut();
+    composer.replace_with_pill(at..caret, item.key.clone(), &item.content);
+    composer.insert(" ");
     host.on_mention_inserted(&item);
 }
