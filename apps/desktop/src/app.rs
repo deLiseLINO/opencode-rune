@@ -20,12 +20,15 @@ use crate::{
     Route, appearance, background, commands, context_window, demo, dictation, dirs, events, files,
     find, history, inbox_model, jobs, keymap, knobs, launch, layout_state, model_prefs,
     plugin_host, popup, projects, prompt_history, recent_page, restore, send_failed, servers,
-    session_catalog, session_pages, session_status, settings, shortcuts, slash, start_location, status_toast, stop,
+    session_catalog, session_pages, session_status, settings, shortcuts, start_location, status_toast, stop,
     switcher, tabs, telemetry, turn_diffs, view, wall_ms, windows,
 };
 
 // A static, not a const: a const's bytes are copied into every codegen unit that names it.
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) static FIXTURE: &str = include_str!("../assets/fixture.json");
+#[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+pub(crate) static FIXTURE: &str = "";
 
 pub use opencode_runtime::TabStatus;
 
@@ -46,16 +49,20 @@ pub(crate) struct ViewRuns(pub(crate) std::cell::Cell<u64>);
 /// `TimelineHost::display_hz` to pace streaming text bursts with the display cadence.
 #[derive(Default)]
 pub(crate) struct DisplayHz(pub(crate) std::cell::Cell<Option<f64>>);
-/// Active renderer backing this window (`Cx::renderer_kind`), updated on each root view pass.
+/// Active renderer (`Cx::renderer_kind`) and settled rendering tier (`Cx::render_tier`)
+/// backing this window, updated on each root view pass.
 #[derive(Default)]
-pub(crate) struct ActiveRenderer(pub(crate) std::cell::Cell<rune::RendererKind>);
+pub(crate) struct ActiveRenderer {
+    pub(crate) kind: std::cell::Cell<rune::RendererKind>,
+    pub(crate) tier: std::cell::Cell<Option<rune::RenderTier>>,
+}
 
 pub(crate) static OUTPUT_ERRORS: Slot<OutputErrors> = Slot::new();
 pub(crate) static VIEW_RUNS: Slot<ViewRuns> = Slot::new();
 pub(crate) static DISPLAY_HZ: Slot<DisplayHz> = Slot::new();
 pub(crate) static ACTIVE_RENDERER: Slot<ActiveRenderer> = Slot::new();
 /// Per-code-block soft-wrap overrides keyed by `"{row_key}:{block_index}"` (the timeline's Wrap button).
-pub(crate) static CODE_WRAP: Slot<HashMap<String, bool>> = Slot::new();
+pub(crate) static CODE_WRAP: Slot<crate::view::CodeWrapState> = Slot::new();
 /// This window's display math: its wake when an equation finishes, and its say in when cached
 /// bitmaps go (`rune_kit::math::Client`).
 pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();
@@ -64,8 +71,8 @@ pub(crate) static MATH: Slot<rune_kit::math::Client> = Slot::new();
 pub(crate) static FRAMED: Slot<bool> = Slot::new();
 /// Monotonic fixture send counter for synthetic reply/prompt IDs.
 pub(crate) static FIXTURE_SENDS: Slot<u32> = Slot::new();
-/// The subagent call whose row is under the pointer, its chevron slid in (`subagent_card`).
-pub(crate) static AGENT_HOVER: Slot<Option<String>> = Slot::new();
+/// The subagent call whose row is under the pointer, scoped by session (`subagent_card`).
+pub(crate) static AGENT_HOVER: Slot<Option<(String, String)>> = Slot::new();
 
 #[derive(Default)]
 pub struct App {
@@ -206,7 +213,7 @@ pub(crate) fn auto_focus_composer(tx: &Tx) -> bool {
 
 fn clamp_zoom(z: f32) -> f32 { z.clamp(shortcuts::ZOOM_MIN, shortcuts::ZOOM_MAX) }
 
-fn inbox_active(i: &Inbox) -> bool { i.steering().next().is_some() || i.compaction.is_some() }
+fn inbox_active(i: &Inbox) -> bool { stop::resuming(i) }
 
 /// As in Desktop: the server's image for a project or its letter, never a file found in its
 /// folder (a repo may hold another app's icon, `~/code` every app's).
@@ -220,24 +227,13 @@ impl App {
     pub fn toggle_expanded(&mut self, key: &str) -> bool { session_view::disclosure::toggle_expanded(self, key) }
     pub fn shutting(&self, key: &str) -> bool { session_view::disclosure::is_shutting(self, key) }
     pub fn mark_copied(&mut self, key: impl Into<String>, tx: &mut Tx) { session_view::copied::mark_copied(self, key, tx); }
-    pub fn copied(&self, key: &str) -> bool { session_view::copied::is_copied(self, key) }
+    pub fn copied(&self, key: &str) -> bool { self.timeline_fx.copied.contains(key) }
     pub(crate) fn view_runs(&self) -> u64 { self.kernel.slots.try_untracked(&VIEW_RUNS).map_or(0, |r| r.0.get()) }
-
-    pub(crate) fn bump_view_runs(&self) {
-        if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) {
-            r.0.set(r.0.get().wrapping_add(1));
-        }
-    }
-
-    pub(crate) fn active_renderer(&self) -> rune::RendererKind {
-        self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.0.get())
-    }
-
-    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) {
-        if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) {
-            r.0.set(kind);
-        }
-    }
+    pub(crate) fn bump_view_runs(&self) { if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) { r.0.set(r.0.get().wrapping_add(1)); } }
+    pub(crate) fn active_renderer(&self) -> rune::RendererKind { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.kind.get()) }
+    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.kind.set(kind); } }
+    pub(crate) fn render_tier(&self) -> Option<rune::RenderTier> { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).and_then(|r| r.tier.get()) }
+    pub(crate) fn set_render_tier(&self, tier: Option<rune::RenderTier>) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.tier.set(tier); } }
 
     pub(crate) fn empty() -> App {
         crate::init_features();
@@ -267,6 +263,7 @@ impl App {
 
     /// Back to Home, dropping a session that was still opening.
     pub(crate) fn go_home(&mut self, tx: &mut Tx) {
+        self.clear_header_launch();
         let arrived = self.route != Route::Home;
         if arrived {
             *self.gestures.home_return_tab = self.current_tab();
@@ -289,11 +286,11 @@ impl App {
         let deferred = fixture_path.is_none() && launch::deferred();
         let want_live = fixture_path.is_none() && !demo::requested() && (deferred || flag("--live") || (!headless()));
         if want_live && app.load_live(server, false) { return app; }
-        let src = match &fixture_path {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
+        app.load_fixture(&match &fixture_path {
             Some(p) => std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}")),
             None => FIXTURE.to_owned(),
-        };
-        app.load_fixture(&src);
+        });
         // The demo plays on Kit's own zoom; a fixture run never saves it.
         if demo::requested() && arg("--zoom").is_none() && !headless() && let Some(z) = tabs::load_zoom() {
             *app.zoom = clamp_zoom(z);
@@ -327,8 +324,7 @@ impl App {
     }
 
     pub(crate) fn new() -> App {
-        // A harness run that writes keeps a real window's rows, so its tabs and drafts come back.
-        Self::new_window(if harness_writes() { windows::first_saved() } else { windows::Window::unsaved() })
+        Self::new_window(windows::initial_window())
     }
 
     /// Initializes an unsaved built-in fixture world on the live `streaming` scene for the
@@ -355,11 +351,12 @@ impl App {
         app
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
     pub(crate) fn load_fixture(&mut self, src: &str) {
         let (v, transcripts) = opencode_kit::model::parse_fixture_json(src).unwrap_or_else(|e| panic!("fixture JSON: {e}"));
         self.composer_ext.pickers.load(&v);
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).load(&v);
-        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(slash::commands(&v["commands"]));
+        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(crate::slash::commands(&v["commands"]));
         *self.fixture_run.base_ms = v["now"].as_i64().unwrap_or(0);
         *self.now_ms = *self.fixture_run.base_ms;
         *self.projects = opencode_kit::model::parse_projects(&v["projects"]);
@@ -388,6 +385,7 @@ impl App {
         }
         *self.fixture_run.fixture = v;
         *self.source = Source::Fixture;
+        self.clear_inbox_list_reads();
         self.init_used_projects(None);
         self.sort_projects();
         if arg("--directory").is_none() && let Some(p) = self.projects.first() {
@@ -395,10 +393,13 @@ impl App {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+    pub(crate) fn load_fixture(&mut self, _src: &str) {}
     pub(crate) fn load_live(&mut self, server: Server, fallback_fixture: bool) -> bool {
-        *self.settings = settings::load();
+        *self.settings = appearance::load_cached_settings();
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         let setting_changed = servers::sync_local_server_disabled(self.settings.disable_local_server, attended());
+        appearance::reconcile_settings_renderer(&mut self.settings, attended());
         let local_disabled = servers::local_server_disabled();
         #[cfg(not(target_arch = "wasm32"))]
         if setting_changed {
@@ -435,7 +436,9 @@ impl App {
             servers::runtime::bind(self, server)
         };
         let is_settings = self.window.is_settings();
-        let doc = if is_settings { Default::default() } else { telemetry::startup("launch.window_doc", || restore::read_window(self)) };
+        let mut doc = if is_settings { Default::default() } else { telemetry::startup("launch.window_doc", || restore::read_window(self)) };
+        let explicit_session = arg("--session");
+        if explicit_session.is_some() { doc.last_active_url = None; }
         if !is_settings {
             let saved_tabs = doc.tabs.as_ref().map(|list| list.iter().map(|t| Tab::from_doc(t, doc.info(&t.key()))).collect());
             self.kernel.slots.get_mut(&restore::RESTORE).unread_tabs = doc.unread_tabs.clone();
@@ -484,6 +487,9 @@ impl App {
         crate::pickers::saved::restore(self);
         if !is_settings {
             telemetry::startup("launch.restore_ui", || self.restore_ui(&doc, &server.base));
+            if let Some(id) = explicit_session.as_deref().and_then(crate::switcher::parse_session_id) {
+                *self.route = Route::Session { id: id.to_owned(), server: ServerKey::sidecar() };
+            }
             if local_disabled {
                 let on_sidecar = match &*self.route {
                     Route::Session { server, .. } => server.is_sidecar(),
@@ -503,6 +509,7 @@ impl App {
         *self.now_ms = *self.fixture_run.base_ms;
         let allow_send = !flag("--read-only") && attended();
         *self.source = Source::Live { server, requests: None, writes: None, allow_send };
+        self.clear_inbox_list_reads();
         self.open_outbox();
         // A window whose server answers after its first frame lists what that server last listed.
         if deferred && !local_disabled {
@@ -510,8 +517,6 @@ impl App {
             launch::saved_catalog::restore(self);
             launch::saved_gutters::restore(self);
         }
-        // After the saved list: a restored session's folder is its info's.
-        crate::location_missing::restore(self);
         if !is_settings {
             tabs::navigation_switch::sync(self, &mut Tx::default());
         }
@@ -633,18 +638,17 @@ impl App {
 
     /// `App::on_active_trim`: bounded periodic sweep on Rune's 30 s sustained active drawing
     /// schedule (`RestEffect::TrimUnused`, zero idle wakeups). Returns `false` (no redraw).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool { crate::shell::memory_reclaim::active_trim(s, tx) }
 
-    /// `id` and its loaded parents, up to 32 steps.
+    /// `id` and its loaded (or `session_states`-remembered) parents, up to 32 steps.
     pub(crate) fn ancestors<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
-        std::iter::successors(Some(id), |cur| self.session_untracked(cur)?.parent.as_deref()).take(33)
+        crate::session_state::ancestors_here(self, id)
     }
 
-    /// The first session in `id`'s parent chain (itself included) that isn't loaded, so a
-    /// running subagent can be traced to its tab.
+    /// The first session in `id`'s parent chain (itself included) that isn't loaded or known missing,
+    /// so a running subagent or restored child can be traced to its tab.
     pub(crate) fn missing_ancestor(&self, id: &str) -> Option<String> {
-        self.ancestors(id).take(32).last().filter(|cur| self.session_untracked(cur).is_none()).map(str::to_owned)
+        self.ancestors(id).take(32).find(|cur| self.session_untracked(cur).is_none() && !crate::session_state::is_missing(self, cur)).map(str::to_owned)
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> { let _ = &*self.sessions; self.session_untracked(id) }
@@ -676,7 +680,7 @@ impl App {
     /// child sub-agents so completed historical turns never re-enter live step mode when a new
     /// prompt or steer is queued.
     pub fn session_executing(&self, id: &str) -> bool {
-        if self.stops.pending(id) || self.stops.has(id) { return false; }
+        if self.stops.has(id) { return false; }
         self.running.contains(id)
             || (self.active_unsynced()
                 && matches!(
@@ -687,7 +691,7 @@ impl App {
 
     fn last_settled_message<'a>(&self, t: &'a Transcript) -> Option<&'a Message> {
         t.messages.iter().rev().find(|m| {
-            !matches!(m, Message::Notice(_))
+            !matches!(m, Message::Notice(n) if !matches!(n.kind, opencode_kit::model::NoticeKind::Idle))
                 && !matches!(
                     self.unsent.state(m.id()),
                     Some(send_failed::State::Waiting | send_failed::State::Unconfirmed | send_failed::State::Failed),
@@ -705,20 +709,21 @@ impl App {
         }
     }
 
-    /// Whether session `id` itself is busy: running on the server, waiting on queued/steered
+    /// Whether session `id` itself is busy: running on the server, waiting on steered
     /// prompts or pending compaction in its inbox, starting a fresh session, or — before
     /// `/api/session/active` has synced on a cold open/reconnect (or in fixture mode) — holding
     /// an unsettled turn in its transcript.
     pub fn session_busy(&self, id: &str) -> bool {
         if self.stops.pending(id) { return false; }
         if self.running.contains(id) || self.inbox_busy(id) || self.queue.starts.has(id) { return true; }
-        if self.stops.has(id) { return false; }
+        if self.stops.confirmed(id) { return false; }
         if self.active_unsynced() {
             return Tracked::untracked(&self.transcripts).get(id).is_some_and(|t| self.transcript_unsettled(t));
         }
         // Keep optimistic busy for a freshly submitted prompt before `session.execution.started`
         // arrives, while never treating an idle server session's uncompleted assistant turn as busy.
-        matches!(self.last_settled_for(id), Some(Message::User { .. }))
+        matches!(self.last_settled_for(id), Some(Message::User { id, .. })
+            if matches!(self.unsent.state(id), Some(send_failed::State::Sending | send_failed::State::Accepted)))
     }
 
     /// Whether `id` or any descendant sub-agent is busy (running, waiting on inbox/compaction
@@ -782,7 +787,8 @@ impl App {
             *self.default_dir = dir;
         }
         *self.opening = None;
-        self.open_draft_tab();
+        let draft_id = self.open_draft_tab();
+        crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
         if self.fixture_run.stage.is_none() && auto_focus_composer(tx) { self.composer.focused = true; }
         tx.settle();
     }

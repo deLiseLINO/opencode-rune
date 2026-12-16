@@ -3,7 +3,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -13,15 +12,20 @@ use serde_json::{Value, json};
 use crate::{Parked, copies, draft_doc, preview, undo};
 
 mod debounce;
+mod digest;
+pub(crate) use digest::{Digest, Written, digest_str, digest_value};
 mod draft_text;
 
-pub use draft_text::DraftText;
 pub(crate) use debounce::{
-    PersistDebounce, PersistDebounceEffect, PersistDebounceEvent, PreviewDebounceEffect, PreviewDebounceEvent,
-    PreviewRouteDebounce, RouteDraftDebounce, RouteDraftDebounceEffect, RouteDraftDebounceEvent,
+    DRAFT_PERSIST_WAKE_KEY, DraftPersistDebounce, DraftPersistDebounceEffect,
+    DraftPersistDebounceEvent, PersistDebounce, PersistDebounceEffect, PersistDebounceEvent,
+    PreviewDebounceEffect, PreviewDebounceEvent, PreviewRouteDebounce, RouteDraftDebounce,
+    RouteDraftDebounceEffect, RouteDraftDebounceEvent,
 };
+pub use draft_text::DraftText;
 pub(crate) use draft_text::{
-    fnv1a64, map_has_slack, set_has_slack, shrink_map_2x, shrink_set_2x, shrink_vec_2x, vec_has_slack,
+    fnv1a64, map_has_slack, set_has_slack, shrink_map_2x, shrink_set_2x, shrink_vec_2x,
+    vec_has_slack,
 };
 
 /// The page a window shows (`Home`, a draft tab's new-session page, or a session on a server).
@@ -37,7 +41,10 @@ pub enum RestoreRoute {
 
 impl RestoreRoute {
     pub fn session(server: ServerKey, id: impl Into<String>) -> RestoreRoute {
-        RestoreRoute::Session { server, id: id.into() }
+        RestoreRoute::Session {
+            server,
+            id: id.into(),
+        }
     }
 
     /// The draft key for this route: a session's id, or a draft tab's.
@@ -170,7 +177,13 @@ pub struct InboxUi {
 
 impl Default for InboxUi {
     fn default() -> Self {
-        InboxUi { working_expanded: true, recent_expanded: false, archived_expanded: false, working_placement: WorkingPlacement::Shelf, home_automations: false }
+        InboxUi {
+            working_expanded: true,
+            recent_expanded: false,
+            archived_expanded: false,
+            working_placement: WorkingPlacement::Shelf,
+            home_automations: false,
+        }
     }
 }
 
@@ -188,7 +201,8 @@ impl InboxUi {
             "homeAutomationsExpanded": self.home_automations,
         });
         if let (Some(map), Some(obj)) = (cutoffs, out.as_object_mut()) {
-            let entries: serde_json::Map<String, Value> = map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            let entries: serde_json::Map<String, Value> =
+                map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             obj.insert("serverCutoffs".into(), Value::Object(entries));
         }
         out
@@ -199,9 +213,17 @@ impl InboxUi {
         InboxUi {
             working_expanded: v["workingExpanded"].as_bool().unwrap_or(d.working_expanded),
             recent_expanded: v["recentExpanded"].as_bool().unwrap_or(d.recent_expanded),
-            archived_expanded: v["archivedExpanded"].as_bool().unwrap_or(d.archived_expanded),
-            working_placement: if v["workingPlacement"].as_str() == Some("inline") { WorkingPlacement::Inline } else { WorkingPlacement::Shelf },
-            home_automations: v["homeAutomationsExpanded"].as_bool().unwrap_or(d.home_automations),
+            archived_expanded: v["archivedExpanded"]
+                .as_bool()
+                .unwrap_or(d.archived_expanded),
+            working_placement: if v["workingPlacement"].as_str() == Some("inline") {
+                WorkingPlacement::Inline
+            } else {
+                WorkingPlacement::Shelf
+            },
+            home_automations: v["homeAutomationsExpanded"]
+                .as_bool()
+                .unwrap_or(d.home_automations),
         }
     }
 }
@@ -212,7 +234,10 @@ pub fn parse_inbox_server_cutoffs(v: &Value) -> Option<BTreeMap<String, i64>> {
     let obj = v.get("serverCutoffs")?.as_object()?;
     let mut map = BTreeMap::new();
     for (k, val) in obj {
-        if let Some(ms) = val.as_i64().or_else(|| val.as_f64().filter(|n| n.is_finite()).map(|n| n as i64)) {
+        if let Some(ms) = val
+            .as_i64()
+            .or_else(|| val.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+        {
             map.insert(k.clone(), ms);
         }
     }
@@ -233,7 +258,9 @@ pub struct RestoreVersions {
     pub closed: u64,
     pub project_state: u64,
     pub side: u64,
+    pub browser: u64,
     pub restore: u64,
+    pub parked_drafts: u64,
     pub add_menu: u64,
     pub quote: u64,
     pub home_state: u64,
@@ -264,76 +291,6 @@ pub(crate) struct ActiveDraftKey {
     pub(crate) shown: String,
     pub(crate) tab: TabKey,
     pub(crate) encoded: String,
-}
-
-/// Content digest `(byte_len, hash_lo, hash_hi)` of serialized JSON text, replacing full
-/// `serde_json::Value` DOM trees and draft `String`s in [`Written`].
-pub(crate) type Digest = (usize, u64, u64);
-
-struct DigestWriter {
-    len: usize,
-    h1: DefaultHasher,
-    h2: DefaultHasher,
-}
-
-impl DigestWriter {
-    fn new() -> Self {
-        let mut h2 = DefaultHasher::new();
-        h2.write(&[0x5a, 0xa5, 0x3c, 0xc3, 0x96, 0x69, 0xf0, 0x0f]);
-        Self { len: 0, h1: DefaultHasher::new(), h2 }
-    }
-
-    fn feed(&mut self, buf: &[u8]) {
-        self.len = self.len.saturating_add(buf.len());
-        self.h1.write(buf);
-        self.h2.write(buf);
-    }
-
-    fn finish(self) -> Digest {
-        (self.len, self.h1.finish(), self.h2.finish())
-    }
-}
-
-impl std::io::Write for DigestWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.feed(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-}
-
-pub(crate) fn digest_str(s: &str) -> Digest {
-    let mut w = DigestWriter::new();
-    w.feed(s.as_bytes());
-    w.finish()
-}
-
-pub(crate) fn digest_value(v: &Value) -> Digest {
-    let mut w = DigestWriter::new();
-    serde_json::to_writer(&mut w, v).ok();
-    w.finish()
-}
-
-/// Content digests of the rows this window last wrote (or read): its keys and each draft document.
-#[derive(Default)]
-pub(crate) struct Written {
-    pub(crate) keys: HashMap<&'static str, Digest>,
-    pub(crate) drafts: HashMap<String, Digest>,
-}
-
-impl Written {
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        let mut total = self
-            .keys
-            .capacity()
-            .saturating_mul(size_of::<&'static str>() + size_of::<Digest>() + 1)
-            .saturating_add(self.drafts.capacity().saturating_mul(size_of::<String>() + size_of::<Digest>() + 1));
-        for k in self.drafts.keys() {
-            total = total.saturating_add(k.capacity());
-        }
-        total
-    }
 }
 
 /// The window's state beyond what the first frame needed. The boot packet holds the shown draft
@@ -374,8 +331,13 @@ pub struct Restore {
     /// Last seen monotonic version tuple from `RestoreHost::restore_versions` (`Cell` so recording
     /// post-write versions never bumps the `RESTORE` tracked slot).
     pub(crate) versions: Cell<Option<RestoreVersions>>,
+    /// Monotonic revision bumped strictly when `drafts`, `parked`, or `blobs` mutate (`Cell`),
+    /// decoupling `full_drafts_changed` from unrelated `RESTORE` bumps during single-tab typing.
+    pub(crate) parked_drafts_rev: Cell<u64>,
     /// Debounce phase for per-frame scheduled `restore.persist` ticks (`Cell`: zero slot bumps).
     pub(crate) debounce: Cell<PersistDebounce>,
+    /// Debounce phase coalescing active-composer draft journaling (`Cell`: zero slot bumps).
+    pub(crate) draft_debounce: Cell<DraftPersistDebounce>,
     /// Debounce phase coalescing route-driven draft stamps during rapid tab switching (`Cell`).
     pub(crate) route_draft_debounce: Cell<RouteDraftDebounce>,
     /// Last observed `route` version in `flush_drafts_immediate` (`Cell`), independent of
@@ -393,6 +355,12 @@ pub struct Restore {
     pub(crate) active_draft_key: RefCell<Option<ActiveDraftKey>>,
     /// Order-independent hash of the last open-tab + routed-session ID set used for `side`/`side.rest`.
     pub(crate) hot_side_hash: Cell<Option<u64>>,
+    /// Last observed `(tabs, route)` version pair so opening/closing a tab between debounced
+    /// flushes latches `side_rest_dirty` even if the hot set returns to its previous hash.
+    pub(crate) last_seen_hot_ver: Cell<Option<(u64, u64)>>,
+    /// Set whenever hot-set membership may have changed between debounced flushes, forcing the
+    /// next `sync_side_restore` to re-verify `side.rest`.
+    pub(crate) side_rest_dirty: Cell<bool>,
     /// Last verified 128-bit stamp of `side.rest`'s persisted non-hot sessions + `shared_open`
     /// while hydrated (`None` before first hydrated diff or after invalidation).
     pub(crate) side_rest_stamp: Cell<Option<(u64, u64)>>,
@@ -401,6 +369,10 @@ pub struct Restore {
     /// `true` when a scheduled poll deferred `side` / `side.rest` persistence during an active
     /// resize drag, cleared on the first flush after drag end/cancel or on `poll_restore_now`.
     pub(crate) side_deferred: Cell<bool>,
+    /// Last verified content stamps of persisted hot/cold browser tabs and favicons (`Cell`).
+    pub(crate) browser_hot_stamp: Cell<Option<u64>>,
+    pub(crate) browser_rest_stamp: Cell<Option<u64>>,
+    pub(crate) browser_icons_stamp: Cell<Option<u64>>,
     /// Last verified 128-bit canonical stamp of all non-empty drafts and their resolved tab keys
     /// (`None` before first full sync, after an active-draft write, or after invalidation).
     pub(crate) drafts_stamp: Cell<Option<(u64, u64)>>,
@@ -442,7 +414,34 @@ impl Restore {
 
     /// First non-blank line of parked draft `key` in O(1) without decompressing compressed drafts.
     pub fn draft_first_line(&self, key: &str) -> Option<&str> {
-        self.drafts.get(key).and_then(DraftText::first_nonblank_line)
+        self.drafts
+            .get(key)
+            .and_then(DraftText::first_nonblank_line)
+    }
+
+    /// Monotonic version of parked drafts, parked parts, and blob tracking (excluding unrelated
+    /// `RESTORE` slot bumps such as undo saves, copies, previews, or inbox disclosures).
+    #[inline]
+    pub fn parked_drafts_version(&self) -> u64 {
+        self.parked_drafts_rev.get().wrapping_add(self.blobs.revision)
+    }
+
+    /// Marks parked draft / blob maps as mutated without bumping the tracked `RESTORE` slot.
+    #[inline]
+    pub fn note_parked_drafts_changed(&self) {
+        self.parked_drafts_rev.set(self.parked_drafts_rev.get().wrapping_add(1));
+    }
+
+    /// Whether active-composer draft journaling is waiting on its trailing debounce deadline.
+    #[inline]
+    pub fn has_pending_draft_debounce(&self) -> bool {
+        self.draft_debounce.get().is_pending()
+    }
+
+    /// Clears any pending active-composer draft debounce (used when discarding the shown draft).
+    #[inline]
+    pub fn reset_draft_debounce(&self) {
+        DraftPersistDebounce::reset(&self.draft_debounce);
     }
 
     /// Replaces parked draft text for `key` (removing blank entries).
@@ -452,6 +451,7 @@ impl Restore {
         } else {
             self.drafts.insert(key, DraftText::live(text));
         }
+        self.note_parked_drafts_changed();
     }
 
     /// Removes in-memory draft text, parked parts, parked editor, and pending/unhydrated blob
@@ -461,6 +461,7 @@ impl Restore {
         self.parked.remove(key);
         self.edits.remove(key);
         self.blobs.clear_draft(key);
+        self.note_parked_drafts_changed();
     }
 
     /// Whether draft `key` has in-flight SQLite attachment blob reads (guards Send/Queue/Steer).
@@ -485,12 +486,20 @@ impl Restore {
 
     /// Cancels in-flight and retained unhydrated blob tracking for `key` (on discard/promote/tear).
     pub fn cancel_draft_blobs(&mut self, key: &str) -> bool {
-        self.blobs.clear_draft(key)
+        let changed = self.blobs.clear_draft(key);
+        if changed {
+            self.note_parked_drafts_changed();
+        }
+        changed
     }
 
     /// Cancels only in-flight blob reads for `key`, preserving any retained `unhydrated` stubs.
     pub fn cancel_pending_draft_blobs(&mut self, key: &str) -> bool {
-        self.blobs.clear_pending(key)
+        let changed = self.blobs.clear_pending(key);
+        if changed {
+            self.note_parked_drafts_changed();
+        }
+        changed
     }
 
     /// Cancels in-flight reads on `from` and transfers any retained `unhydrated` stubs to `to`
@@ -500,13 +509,17 @@ impl Restore {
         if from != to {
             self.blobs.move_unhydrated(from, to);
         }
+        self.note_parked_drafts_changed();
     }
 
     pub(crate) fn has_collection_slack(&self) -> bool {
         map_has_slack(&self.drafts)
             || map_has_slack(&self.parked)
             || map_has_slack(&self.edits)
-            || self.written.try_borrow().is_ok_and(|w| map_has_slack(&w.drafts))
+            || self
+                .written
+                .try_borrow()
+                .is_ok_and(|w| map_has_slack(&w.drafts))
             || self.blobs.has_trimmable()
             || self.undo.has_slack()
             || self.parked.values().any(Parked::has_vec_slack)
@@ -514,9 +527,17 @@ impl Restore {
 
     fn has_trimmable_drafts(&self) -> bool {
         let shown = self.shown.as_deref();
-        self.drafts.iter().any(|(k, d)| shown != Some(k.as_str()) && d.can_trim())
-            || self.parked.iter().any(|(k, p)| shown != Some(k.as_str()) && p.has_dehydratable())
-            || self.edits.iter().any(|(k, e)| shown != Some(k.as_str()) && e.history_len() == (0, 0))
+        self.drafts
+            .iter()
+            .any(|(k, d)| shown != Some(k.as_str()) && d.can_trim())
+            || self
+                .parked
+                .iter()
+                .any(|(k, p)| shown != Some(k.as_str()) && p.has_dehydratable())
+            || self
+                .edits
+                .iter()
+                .any(|(k, e)| shown != Some(k.as_str()) && e.history_len() == (0, 0))
             || self.has_collection_slack()
     }
 
@@ -526,6 +547,7 @@ impl Restore {
         self.stamp.set(None);
         self.versions.set(None);
         self.debounce.set(PersistDebounce::Clean);
+        self.draft_debounce.set(DraftPersistDebounce::Clean);
         self.route_draft_debounce.set(RouteDraftDebounce::Clean);
         self.last_seen_route.set(None);
         self.preview_debounce.set(PreviewRouteDebounce::Unseen);
@@ -534,9 +556,14 @@ impl Restore {
         self.full_drafts_ver.set(None);
         *self.active_draft_key.borrow_mut() = None;
         self.hot_side_hash.set(None);
+        self.last_seen_hot_ver.set(None);
+        self.side_rest_dirty.set(false);
         self.side_rest_stamp.set(None);
         self.side_rest_ver.set(None);
         self.side_deferred.set(false);
+        self.browser_hot_stamp.set(None);
+        self.browser_rest_stamp.set(None);
+        self.browser_icons_stamp.set(None);
         self.drafts_stamp.set(None);
     }
 
@@ -569,7 +596,9 @@ impl Restore {
                     || (self.boot_previews.is_empty() && self.boot_previews.capacity() > 0))
         });
         stale_boot
-            || self.copies.has_trimmable_deferred(current_route, clock, force_deferred)
+            || self
+                .copies
+                .has_trimmable_deferred(current_route, clock, force_deferred)
             || (maintenance && self.has_trimmable_drafts())
     }
 
@@ -597,7 +626,10 @@ impl Restore {
             .active_draft_key
             .try_borrow()
             .ok()
-            .and_then(|k| k.as_ref().map(|e| e.shown.capacity().saturating_add(e.encoded.capacity())))
+            .and_then(|k| {
+                k.as_ref()
+                    .map(|e| e.shown.capacity().saturating_add(e.encoded.capacity()))
+            })
             .unwrap_or(0);
         let mut total = self
             .copies
@@ -628,7 +660,9 @@ impl Restore {
                     .saturating_mul(size_of::<String>() + size_of::<rune::TextEdit>() + 1),
             );
         for ((_, id), bytes) in &self.boot_previews {
-            total = total.saturating_add(id.capacity()).saturating_add(bytes.capacity());
+            total = total
+                .saturating_add(id.capacity())
+                .saturating_add(bytes.capacity());
         }
         for (k, v) in &self.drafts {
             let body = match seen.as_deref_mut() {
@@ -665,7 +699,11 @@ pub(crate) fn organize_expanded_sorted(expanded: &HashSet<String>) -> Vec<&Strin
 
 /// The organized sidebar's state as Desktop's `sidebar.organize` keeps it: Projects shut,
 /// the projects open to their sessions and the projects' order.
-pub fn organize_json(collapsed: bool, expanded: &HashSet<String>, order: &BTreeMap<String, Vec<String>>) -> Value {
+pub fn organize_json(
+    collapsed: bool,
+    expanded: &HashSet<String>,
+    order: &BTreeMap<String, Vec<String>>,
+) -> Value {
     // `expanded`: `Record<"<server>:<project>", boolean>`; `order`: `Record<server, id[]>`.
     let expanded_map: serde_json::Map<String, Value> = organize_expanded_sorted(expanded)
         .into_iter()
@@ -676,18 +714,35 @@ pub fn organize_json(collapsed: bool, expanded: &HashSet<String>, order: &BTreeM
 
 /// Decodes Desktop's `sidebar.organize` JSON (including legacy pre-mixed-server plain lists).
 pub fn parse_organize(v: &Value) -> OrganizeState {
-    let strings = |v: &Value| v.as_array().into_iter().flatten().filter_map(|s| Some(s.as_str()?.to_owned())).collect::<Vec<_>>();
+    let strings = |v: &Value| {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| Some(s.as_str()?.to_owned()))
+            .collect::<Vec<_>>()
+    };
     // Saved before servers mixed: plain lists, of the app's own server's projects.
     let own = ServerKey::SIDECAR;
     let collapsed = v["projectsCollapsed"].as_bool().unwrap_or(false);
     let expanded = match &v["expanded"] {
-        Value::Object(m) => m.iter().filter(|(_, on)| on.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect(),
-        list => strings(list).into_iter().map(|id| format!("{own}:{id}")).collect(),
+        Value::Object(m) => m
+            .iter()
+            .filter(|(_, on)| on.as_bool() == Some(true))
+            .map(|(k, _)| k.clone())
+            .collect(),
+        list => strings(list)
+            .into_iter()
+            .map(|id| format!("{own}:{id}"))
+            .collect(),
     };
     let order = match &v["order"] {
         Value::Object(m) => m.iter().map(|(k, ids)| (k.clone(), strings(ids))).collect(),
         Value::Array(_) => std::iter::once((own.to_owned(), strings(&v["order"]))).collect(),
         _ => BTreeMap::new(),
     };
-    OrganizeState { collapsed, expanded, order }
+    OrganizeState {
+        collapsed,
+        expanded,
+        order,
+    }
 }

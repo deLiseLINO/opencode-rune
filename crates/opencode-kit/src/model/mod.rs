@@ -37,21 +37,21 @@ pub use assistant::{Assistant, AssistantCold};
 pub use attachment::{Attachment, base64_decode, has_user_files, media_hash, parse_attachment, parse_user_attachments, prompt_extras_generation, retain_user_files_grace_detached, set_user_files, user_files, user_files_bytes};
 pub use automation::{AutomationAction, AutomationInfo, AutomationOutcome, AutomationStatus, AutomationTarget, AutomationTime, AutomationTrigger, parse_automation, parse_automations};
 pub use background_result::{BackgroundResult, BackgroundResultKind, parse_background_result};
-pub use catalog::{AttachmentInput, FREE_GROUP_KEY, FreeSplit, Model, ModelGroup, ModelGroupName, ModelPromotion, ModelSpeed, split_free_models};
+pub use catalog::{AttachmentInput, FREE_GROUP_KEY, FreeSplit, Model, ModelGroup, ModelGroupName, ModelInputs, ModelPromotion, ModelSpeed, split_free_models};
 pub use cold_chunks::{COLD_CHUNK_TARGET_BYTES, ColdChunk, PackEffect, PackEvent, Packing};
 pub(crate) use attachment::extras_changed;
 use attachment::parse_attachments;
 pub use compaction::{Compaction, CompactionStatus};
 pub use console_extensions::{CONSOLE_URL, ConsoleMcp, ConsoleMcpLinks, ConsoleWorkspace, console_mcp_links, console_mcps, console_skill_link, console_workspace};
 pub use go_refusal::{GoAction, GoActionKind, GoFundingSource, GoProduct, GoReason, GoRefusal, GoWindow, decode_go_limit_legacy, decode_go_refusal, has_raw_go_action, legacy_go_link, parse_iso_ms};
-pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, NoticeEffect, NoticeEvent, NoticeState, forget_inbox_payload, inbox_payload, parse_inbox_item, step_notice};
+pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, InboxRead, NoticeEffect, NoticeEvent, NoticeState, forget_inbox_payload, inbox_payload, parse_inbox_item, step_notice};
 pub use intern::{
     InternedDir, InternedStr, InternedToolName, OptInternedStr, OptParentId, OptSharedStr,
-    OptTimestamp, PackedTokens, SessionMetadata, SharedStr, intern_agent, intern_agent_opt,
+    OptTimestamp, PackedTokens, SharedStr, intern_agent, intern_agent_opt,
     intern_directory, intern_model, intern_model_opt, intern_parent, intern_parent_opt,
     intern_project, intern_tool_name, interner_table_bytes, prune_interners,
 };
-pub use job::{JobInfo, JobKind, JobKindFilter, JobListQuery, JobLoadPhase, JobStatus, JobTime, JobTracker, JobTrackerEffect, JobTrackerEvent, in_session_tree, is_job_event, merge_job_list, parse_job, parse_job_updated, parse_jobs};
+pub use job::{JobInfo, JobKind, JobKindFilter, JobListQuery, JobLoadPhase, JobProgress, JobStatus, JobTime, JobTracker, JobTrackerEffect, JobTrackerEvent, in_session_tree, is_job_event, merge_job_list, parse_job, parse_job_updated, parse_jobs};
 pub use notice::{Finished, Notice, NoticeKind, Outcome, Retry, StepError, is_notice_event, parse_inbox_notice};
 pub use parse::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_message, parse_messages, parse_projects, parse_session, parse_sessions, parse_wire_page};
 pub use parts::Parts;
@@ -61,7 +61,7 @@ pub use plugin::{PluginFeatures, PluginInfo, PluginSource, PluginState, SkillInf
 pub use prose::{ProseText, ProseTopKind};
 pub use reasoning::{ReasoningText, reasoning_heading};
 pub use session::{BrowserGrant, SessionCold, SessionInfo, SessionOutcome, SessionRare};
-pub use tool::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, CollapsedCallStatus, CollapsedCallSummary, CustomInputSummary, ExecuteGroupFacts, ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary, ToolFileSummary, ToolPayload, ToolPayloadBytes, ToolSummary, current_tool_name, is_chainable_patch, normalize_codemode_tool_name, one_line_prefix, release_tls_zstd_contexts, split_tool_namespace, tool_error_metadata};
+pub use tool::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, CollapsedCallStatus, CollapsedCallSummary, CustomInputSummary, ExecuteGroupFacts, ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, FileChangeStatus, InputScanResult, JobIdField, PreparedToolCalled, PreparedToolFinish, PreparedToolPayload, PreparedToolProgress, ToolDiagnosticSummary, ToolFileSummary, ToolPayload, ToolPayloadBytes, ToolSummary, current_tool_name, is_chainable_patch, normalize_codemode_tool_name, one_line_prefix, release_tls_zstd_contexts, split_tool_namespace, tool_error_metadata};
 pub use transcript::{TextAppendProof, Transcript, UNSEEN};
 pub use crate::project::{LocationInfo, ProjectMeta, add_project_sandbox, parse_location, parse_managed_worktrees, parse_project, parse_worktrees, project_git, project_meta, project_sandboxes, project_sandboxes_version, set_project_sandboxes};
 pub use crate::quote::{CommentOrigin, FileComment, NoteComment, PromptComment, Quote, set_user_comments, user_comments};
@@ -291,6 +291,21 @@ pub(crate) static USER_CREATED_STORE: OnceLock<Mutex<HashMap<String, i64>>> = On
 
 /// User messages' creation times, by message id, as [`user_files`] keeps their files.
 fn user_created_store() -> &'static Mutex<HashMap<String, i64>> { USER_CREATED_STORE.get_or_init(Default::default) }
+
+/// Whether any process-global user-message metadata store (`USER_FILES`, `USER_CREATED_STORE`,
+/// mentions/paths, comments, secrets, or inbox payloads) currently holds entries. Callers may
+/// short-circuit collecting live user message IDs when `false` and call [`prune_interners`]
+/// directly.
+pub fn has_user_message_entries() -> bool {
+    attachment::has_user_files()
+        || USER_CREATED_STORE
+            .get()
+            .is_some_and(|l| !l.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+        || crate::mention::has_entries()
+        || crate::quote::has_entries()
+        || secret::has_entries()
+        || inbox::has_payloads()
+}
 
 /// Like [`retain_user_messages`], returning evicted `USER_FILES` attachment slices so callers can
 /// drop multi-MiB inline blobs off the UI thread.

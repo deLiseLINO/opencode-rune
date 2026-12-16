@@ -1,7 +1,7 @@
 //! System notifications, as OpenCode Desktop posts them (`shell/notifications/notification.tsx` and
 //! the desktop platform's `notify`): when an agent finishes (off by default), when a permission is
 //! asked (on), when the agent asks a question or an MCP server asks for input (on) and when a run
-//! fails (off), for a session with an open tab (or an Inbox session in Inbox layout), and only while the window isn't focused. A click
+//! fails (off), for a session with an open tab (or a listed session in list-based navigation layouts), and only while the window isn't focused. A click
 //! brings the app forward and opens that session. At most 40 stay in the system's list; posting
 //! another takes the oldest out.
 //!
@@ -19,8 +19,9 @@ mod extensions;
 pub mod host;
 pub mod plugin;
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, Weak};
 
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
@@ -39,6 +40,9 @@ pub use opencode_runtime::{NotifyKind, NotifyKind as Kind, NotifyKinds, NotifyKi
 pub const CAP: usize = 40;
 /// Permission requests already posted, so a repeated `permission.asked` doesn't post twice.
 const ASKED: usize = 500;
+/// Maximum OS notification IDs remembered as already cleared so repeated `seen` / `answered`
+/// calls avoid redundant synchronous OS removal RPCs while still clearing pre-restart toasts once.
+const CLEARED_OS_CAP: usize = 1024;
 
 /// One notification to post: what it says and the session a click opens.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,7 +80,10 @@ enum SinkState {
     /// System notification support has not been probed yet.
     #[default]
     Uninitialized,
-    /// Probed (or explicitly cleared) with no active notification sink.
+    /// No active notification sink right now (probe in flight, daemon absent, or unsupported).
+    /// Non-terminal: re-probed whenever backend readiness changes or on subsequent notification
+    /// calls so an initial async probe (such as Linux D-Bus startup) never permanently disables
+    /// notifications.
     Unavailable,
     /// Connected to the system notification center or a custom sink.
     Ready(Box<dyn Sink>),
@@ -89,34 +96,129 @@ enum SinkEvent {
 enum SinkEffect {
     None,
     ConnectSystem,
+    LostSystem,
 }
 
 fn step_sink(state: &mut SinkState, event: SinkEvent) -> SinkEffect {
     match event {
-        SinkEvent::Probe { available } => {
-            if !matches!(state, SinkState::Uninitialized) {
-                return SinkEffect::None;
-            }
-            if available {
+        SinkEvent::Probe { available: true } => {
+            if matches!(state, SinkState::Ready(_)) {
+                SinkEffect::None
+            } else {
                 *state = SinkState::Ready(Box::new(System));
                 SinkEffect::ConnectSystem
-            } else {
-                *state = SinkState::Unavailable;
-                SinkEffect::None
             }
+        }
+        SinkEvent::Probe { available: false } => {
+            let lost = matches!(state, SinkState::Ready(_));
+            if !matches!(state, SinkState::Unavailable) {
+                *state = SinkState::Unavailable;
+            }
+            if lost { SinkEffect::LostSystem } else { SinkEffect::None }
         }
     }
 }
 
+type WeakWaker = Weak<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 pub struct Notifier {
     state: SinkState,
+    /// Last [`STATUS_EPOCH`] observed when syncing `state` with `rune_notify::available()`.
+    observed_epoch: u64,
+    /// Registered `(id, waker)` keeping this window's weak entry in [`WAKERS`] alive for the
+    /// lifetime of the window and unregistered on [`Drop`].
+    waker: Option<(u64, Waker)>,
+}
+
+impl Drop for Notifier {
+    fn drop(&mut self) {
+        if let Some((id, _)) = self.waker.take() {
+            let mut all = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|(entry_id, weak)| *entry_id != id && weak.strong_count() > 0);
+        }
+    }
 }
 
 /// Clicks from any thread, for whichever window they're for ([`actions::take`]).
 pub(crate) static CLICKS: Mutex<Vec<rune_notify::Click>> = Mutex::new(Vec::new());
-/// Every window's waker, so a click wakes the one it's for.
-static WAKERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
+/// Live window wakers as weak references, pruned on [`Notifier::drop`] and during wakeups so
+/// closed windows never retain strong wakers or accumulate entries.
+static WAKERS: Mutex<Vec<(u64, WeakWaker)>> = Mutex::new(Vec::new());
+static NEXT_WAKER_ID: AtomicU64 = AtomicU64::new(1);
+/// Monotonic counter bumped whenever the platform notification backend's readiness may have
+/// changed (Linux `rune_notify::on_permission_change` transitions or Windows identity adoption).
+static STATUS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn wake_all() {
+    let live: Vec<Waker> = {
+        let mut all = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(all.len());
+        all.retain(|(_, weak)| match weak.upgrade() {
+            Some(w) => {
+                live.push(w);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    for wake in live {
+        wake();
+    }
+}
+
+fn note_status_change() {
+    STATUS_EPOCH.fetch_add(1, Ordering::Release);
+    wake_all();
+}
+
+/// Installs the process-wide `rune_notify::on_permission_change` observer once (which on Linux
+/// also starts the background D-Bus probe and `NameOwnerChanged` watcher without blocking).
+fn ensure_observer() {
+    static OBSERVER: Once = Once::new();
+    OBSERVER.call_once(|| {
+        rune_notify::on_permission_change(|_| note_status_change());
+    });
+}
+
+/// Bounded set of OS notification IDs already confirmed cleared in this process (via
+/// `sink.remove` or never posted since the last clear), avoiding redundant synchronous OS
+/// removal RPCs on repeated `seen` / `answered` calls while still clearing pre-restart toasts on
+/// first view.
+#[derive(Default)]
+struct ClearedOsIds {
+    set: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+}
+
+impl ClearedOsIds {
+    /// Marks `id` as cleared. Returns `true` when `id` was not yet in the cleared set (caller
+    /// should issue one OS removal), or `false` when already cleared.
+    fn mark_cleared(&mut self, id: &str) -> bool {
+        if self.set.contains(id) {
+            return false;
+        }
+        while self.set.len() >= CLEARED_OS_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.set.remove(&oldest);
+        }
+        let owned: Arc<str> = Arc::from(id);
+        self.set.insert(Arc::clone(&owned));
+        self.order.push_back(owned);
+        true
+    }
+
+    /// Removes `id` from the cleared set when a new OS notification with that ID is posted or
+    /// clicked so the next clear issues an OS removal.
+    fn forget(&mut self, id: &str) {
+        if self.set.remove(id) {
+            self.order.retain(|existing| &**existing != id);
+        }
+    }
+}
 
 /// What every window and every server's events share, as Desktop's one `NotificationCoordinator`
 /// for all its servers (`shell/notifications/coordinator.ts`, `runtime/server/runtime.tsx:55`):
@@ -127,6 +229,8 @@ pub struct Coordinator {
     /// Posted ids, oldest first, with the server they're from.
     shown: VecDeque<(String, String)>,
     asked: VecDeque<String>,
+    /// Bounded set of OS notification IDs already cleared in this process.
+    cleared_os: ClearedOsIds,
     /// Browser-extension toasts, oldest first: `(os id, extension id, its notification id, the
     /// window whose engine posted it)`. Kept apart from `shown` so an extension can never push one
     /// of OpenCode's own toasts out.
@@ -169,9 +273,7 @@ impl Notifier {
     /// A click on a notification, from any thread: it waits for its window's poll.
     fn click(click: rune_notify::Click) {
         CLICKS.lock().unwrap_or_else(|e| e.into_inner()).push(click);
-        for wake in WAKERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            wake();
-        }
+        wake_all();
     }
 
     fn post(&mut self, note: Note, server: &str, host_focused: bool) {
@@ -188,7 +290,9 @@ impl Notifier {
                 && let Some((oldest, _)) = c.shown.pop_front()
             {
                 sink.remove(&oldest);
+                c.cleared_os.mark_cleared(&oldest);
             }
+            c.cleared_os.forget(&note.id);
             sink.post(&note, server);
             c.shown.push_back((note.id, server.to_owned()));
         });
@@ -196,29 +300,172 @@ impl Notifier {
 
     /// Takes notification `id` out of the system's list, if this run posted it.
     fn take_out(&mut self, id: &str) {
+        let mut sink = match &mut self.state {
+            SinkState::Ready(sink) => Some(sink.as_mut()),
+            _ => None,
+        };
+        COORDINATOR.with_borrow_mut(|c| {
+            let shown_before = c.shown.len();
+            let other_before = c.ext_shown.len() + c.plugin_shown.len();
+            c.shown.retain(|(shown, _)| shown != id);
+            c.ext_shown.retain(|(shown, ..)| shown != id);
+            c.plugin_shown.retain(|(shown, ..)| shown != id);
+            let removed_shown = c.shown.len() != shown_before;
+            let removed_other = c.ext_shown.len() + c.plugin_shown.len() != other_before;
+            if removed_shown || removed_other {
+                if let Some(sink) = sink.as_mut() {
+                    sink.remove(id);
+                }
+                if removed_shown {
+                    c.cleared_os.mark_cleared(id);
+                }
+            }
+        });
+    }
+
+    /// Removes notification `id` from this process's coordinator and asks the OS notification
+    /// center to clear any delivered or pending copy at most once per unposted ID (clearing any
+    /// pre-restart toast on first view, then skipping redundant synchronous OS RPCs until another
+    /// notification with `id` is posted).
+    fn remove_delivered(&mut self, id: &str) {
         let SinkState::Ready(sink) = &mut self.state else {
             return;
         };
-        COORDINATOR.with_borrow_mut(|c| {
+        let needs_os_remove = COORDINATOR.with_borrow_mut(|c| {
             let before = c.shown.len() + c.ext_shown.len() + c.plugin_shown.len();
             c.shown.retain(|(shown, _)| shown != id);
             c.ext_shown.retain(|(shown, ..)| shown != id);
             c.plugin_shown.retain(|(shown, ..)| shown != id);
-            if c.shown.len() + c.ext_shown.len() + c.plugin_shown.len() != before {
-                sink.remove(id);
-            }
+            let was_shown = c.shown.len() + c.ext_shown.len() + c.plugin_shown.len() != before;
+            let newly_cleared = c.cleared_os.mark_cleared(id);
+            was_shown || newly_cleared
         });
+        if needs_os_remove {
+            sink.remove(id);
+        }
+    }
+
+    /// Unconditionally removes `id` from the OS notification center (used when a toast click
+    /// proves a copy is still present in the OS list), then marks `id` cleared so subsequent
+    /// `seen` calls on the same open remain O(1) no-ops.
+    fn force_remove_delivered(&mut self, id: &str) {
+        COORDINATOR.with_borrow_mut(|c| c.cleared_os.forget(id));
+        self.remove_delivered(id);
+    }
+}
+
+/// Connects or updates the system notification sink on a persisted window before posting or
+/// clearing notifications, re-probing `Unavailable` on platforms where availability can transition
+/// asynchronously (e.g. Linux D-Bus worker startup / daemon restart or Windows identity adoption).
+pub(crate) fn ensure_sink(host: &mut dyn NotificationsHost) {
+    sync_sink(host, !cfg!(target_os = "macos"));
+}
+
+/// Keeps the window's notification sink in sync with `rune_notify::available()` without dirtying
+/// `host.notifier_mut()` on steady-state no-op polls.
+fn sync_sink(host: &mut dyn NotificationsHost, recheck_unavailable: bool) {
+    if !host.persists() {
+        return;
+    }
+    ensure_observer();
+    if host.notifier().waker.is_none()
+        && let Some(waker) = host.waker()
+    {
+        let id = NEXT_WAKER_ID.fetch_add(1, Ordering::Relaxed);
+        let weak = Arc::downgrade(&waker);
+        {
+            let mut all = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|(_, existing)| existing.strong_count() > 0);
+            all.push((id, weak));
+        }
+        host.notifier_mut().waker = Some((id, waker));
+    }
+    // Load STATUS_EPOCH before probing available() so a readiness transition that finishes right
+    // after our probe still leaves STATUS_EPOCH != observed_epoch for the next wakeup.
+    let epoch = STATUS_EPOCH.load(Ordering::Acquire);
+    let needs_probe = {
+        let n = host.notifier();
+        match n.state {
+            SinkState::Uninitialized => true,
+            SinkState::Ready(_) => n.observed_epoch != epoch,
+            SinkState::Unavailable => n.observed_epoch != epoch || recheck_unavailable,
+        }
+    };
+    if !needs_probe {
+        return;
+    }
+    let available = rune_notify::available();
+    let unchanged = {
+        let n = host.notifier();
+        n.observed_epoch == epoch
+            && matches!(
+                (&n.state, available),
+                (SinkState::Ready(_), true) | (SinkState::Unavailable, false)
+            )
+    };
+    if unchanged {
+        return;
+    }
+    let effect = {
+        let n = host.notifier_mut();
+        n.observed_epoch = epoch;
+        step_sink(&mut n.state, SinkEvent::Probe { available })
+    };
+    match effect {
+        SinkEffect::None => {}
+        SinkEffect::ConnectSystem => connect_system(),
+        SinkEffect::LostSystem => extensions::on_sink_lost(host),
     }
 }
 
 /// Request `id` was answered (here, in another window, from its toast, or the server settled
 /// it): its notification goes, as the dock's does.
 pub fn answered(host: &mut dyn NotificationsHost, id: &str) {
-    host.notifier_mut().take_out(&format!("req-{id}"));
+    if id.is_empty() {
+        return;
+    }
+    ensure_sink(host);
+    if !host.notifier().shows() {
+        return;
+    }
+    host.notifier_mut().remove_delivered(&format!("req-{id}"));
+}
+
+/// Like [`answered`], for an actionable toast button click that proves `req-{id}` is still
+/// present in the OS notification list (symmetric with `run-` click dismissal in [`poll`]).
+pub(crate) fn answered_click(host: &mut dyn NotificationsHost, id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    ensure_sink(host);
+    if !host.notifier().shows() {
+        return;
+    }
+    host.notifier_mut().force_remove_delivered(&format!("req-{id}"));
 }
 
 /// A session's run notification goes once the session has been looked at.
 pub fn seen(host: &mut dyn NotificationsHost, session: &str) {
+    if session.is_empty() {
+        return;
+    }
+    ensure_sink(host);
+    if !host.notifier().shows() {
+        return;
+    }
+    host.notifier_mut().remove_delivered(&format!("run-{session}"));
+}
+
+/// Clears a session's run notification only when this process's coordinator already tracks it
+/// (used during rapid held-key tab scrubbing before the final target settles).
+pub fn seen_if_shown(host: &mut dyn NotificationsHost, session: &str) {
+    if session.is_empty() {
+        return;
+    }
+    ensure_sink(host);
+    if !host.notifier().shows() {
+        return;
+    }
     host.notifier_mut().take_out(&format!("run-{session}"));
 }
 
@@ -251,15 +498,10 @@ pub fn on_action(host: &mut dyn NotificationsHost, click: &mut rune_notify::Clic
     actions::act(host, click)
 }
 
-/// Opens clicked notifications' sessions, and connects the system the first time a live window
-/// polls.
+/// Opens clicked notifications' sessions and keeps the system notification sink synced with
+/// backend readiness.
 pub fn poll(host: &mut dyn NotificationsHost, tx: &mut Tx) -> bool {
-    if matches!(host.notifier().state, SinkState::Uninitialized) && host.persists() {
-        let available = rune_notify::available();
-        if matches!(step_sink(&mut host.notifier_mut().state, SinkEvent::Probe { available }), SinkEffect::ConnectSystem) {
-            connect_system(host);
-        }
-    }
+    sync_sink(host, false);
     let mut opened = false;
     for mut click in actions::take(host) {
         if click.get("kind") == Some("plugin") {
@@ -313,6 +555,9 @@ pub fn poll(host: &mut dyn NotificationsHost, tx: &mut Tx) -> bool {
         if session.is_empty() {
             continue;
         }
+        if click.id.starts_with("run-") {
+            host.notifier_mut().force_remove_delivered(&click.id);
+        }
         if host.is_live() {
             host.activate_window(click.activation_token());
         }
@@ -333,11 +578,11 @@ fn click_server(own_base: Option<&str>, from: &str) -> ServerKey {
     ServerKey::new(from)
 }
 
-fn connect_system(host: &dyn NotificationsHost) {
-    if let Some(waker) = host.waker() {
-        WAKERS.lock().unwrap_or_else(|e| e.into_inner()).push(waker);
-    }
-    rune_notify::on_click(Notifier::click);
+fn connect_system() {
+    static CLICK_HANDLER: Once = Once::new();
+    CLICK_HANDLER.call_once(|| {
+        rune_notify::on_click(Notifier::click);
+    });
 }
 
 struct System;
@@ -392,8 +637,9 @@ pub fn identify(product: &win_install::Product, headless: bool) {
         return;
     }
     #[cfg(target_os = "windows")]
-    if let Err(e) = rune_notify::adopt(&rune_notify::Identity::new(product.id(), product.name())) {
-        eprintln!("notifications: {e}");
+    match rune_notify::adopt(&rune_notify::Identity::new(product.id(), product.name())) {
+        Ok(()) => note_status_change(),
+        Err(e) => eprintln!("notifications: {e}"),
     }
     #[cfg(target_os = "linux")]
     {
@@ -401,6 +647,9 @@ pub fn identify(product: &win_install::Product, headless: bool) {
         if let Err(e) = rune_notify::register(&rune_notify::Identity::new(entry, product.name())) {
             eprintln!("notifications: {e}");
         }
+        // Install the permission-change observer and start the non-blocking D-Bus backend probe
+        // early so readiness settles before the first notification or poll.
+        ensure_observer();
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = product;
@@ -433,10 +682,11 @@ fn settle_once(product: win_install::Product) {
         if let Some(done) = win_install::repair_scheme(&product, &root) {
             eprintln!("notifications: {done}");
         }
-        if found == win_install::Identity::Installed
-            && let Err(e) = rune_notify::adopt(&rune_notify::Identity::new(product.id(), product.name()).activation(product.scheme()))
-        {
-            eprintln!("notifications: {e}");
+        if found == win_install::Identity::Installed {
+            match rune_notify::adopt(&rune_notify::Identity::new(product.id(), product.name()).activation(product.scheme())) {
+                Ok(()) => note_status_change(),
+                Err(e) => eprintln!("notifications: {e}"),
+            }
         }
         // A toast's button reaches this process straight away where the install registered the
         // activator; elsewhere the registration is inert and buttons act through the toast's event.

@@ -81,7 +81,7 @@ pub struct RewindState {
     /// Each session's rewinds, undos and redos (`machine.rs`).
     sessions: HashMap<String, SessionRevert>,
     /// Each session's prompt on its way back after a Stop (`take_back.rs`).
-    taking: HashMap<String, take_back::TakeBack>,
+    taking: Vec<take_back::TakeBack>,
     /// Failed step keys (`{session_id}:{assistant_id}:{created_ms}`) whose prompt was already
     /// recalled on a limit/Go refusal.
     recalled: HashSet<String>,
@@ -92,7 +92,7 @@ impl RewindState {
     pub fn busy(&self, session: &str) -> bool { self.sessions.get(session).is_some_and(SessionRevert::running) }
     /// True while a stop-induced prompt take-back is active for `session`.
     pub fn taking_back(&self, session: &str) -> bool {
-        self.taking.get(session).is_some_and(|tb| !matches!(tb.state, opencode_runtime::machines::take_back::State::Idle))
+        self.taking.iter().any(|tb| tb.owner.session == session)
     }
     pub fn menu_is(&self, session: &str, message_id: &str) -> bool {
         self.menu.as_ref().is_some_and(|(s, m)| s == session && m == message_id)
@@ -111,6 +111,10 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn transcript_mut(&mut self, session: &str) -> Option<&mut Transcript>;
     fn inbox(&self, session: &str) -> Option<&Inbox>;
     fn inbox_mut(&mut self, session: &str) -> Option<&mut Inbox>;
+    fn rewind_server(&self) -> &str;
+    /// Content fingerprint of an empty, restorable composer, including transient payloads.
+    fn clear_draft_revision(&self, session: &str) -> Option<u64>;
+    fn remember_prompt(&mut self, session: &str, draft: SavedDraft);
     fn capture_draft(&self, session: &str) -> SavedDraft;
     fn apply_draft(&mut self, session: &str, draft: SavedDraft);
     fn exit_shell(&mut self) {}
@@ -130,8 +134,8 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn popup_open_at(&self, _anchor: &str) -> bool { false }
     fn dismiss_popup(&mut self, _tx: &mut Tx) {}
     fn open_message_popup(&mut self, _menu: Menu, _anchor: String, _session: String, _message_id: String, _tx: &mut Tx) {}
-    fn queue_pending(&mut self, _session: &str, _message_id: &str) {}
-    fn withdraw_pending(&mut self, _session: &str, _message_id: &str) {}
+    fn queue_pending(&mut self, _session: &str, _message_id: &str, _tx: &mut Tx) {}
+    fn withdraw_pending(&mut self, _session: &str, _message_id: &str, _tx: &mut Tx) {}
     fn fork_from_message(&mut self, _session: &str, _message_id: &str, _tx: &mut Tx) {}
 }
 
@@ -159,8 +163,7 @@ fn undo_target(host: &dyn RewindHost, session: &str) -> Option<String> {
         .inbox(session)
         .into_iter()
         .flat_map(|i| i.items.iter().map(|i| i.id.as_str()))
-        .filter(|id| boundary.is_none_or(|b| *id < b))
-        .last();
+        .rfind(|id| boundary.is_none_or(|b| *id < b));
     if let Some(id) = waiting {
         return Some(id.to_owned());
     }
@@ -429,7 +432,7 @@ pub fn commit_staged_revert(host: &mut dyn RewindHost, session: &str) -> bool {
     host.set_session_revert(session, None);
     step_revert(host, session, Event::Committed);
     if let Some(inbox) = host.inbox_mut(session) {
-        inbox.items.retain(|i| i.id < boundary);
+        inbox.retain_items(|i| i.id < boundary);
     }
     if let Some(t) = host.transcript_mut(session) {
         let keep = t.visible_len(Some(&boundary));
@@ -599,7 +602,7 @@ pub fn message_items(host: &dyn RewindHost, session: &str, mid: &str, mut menu: 
 /// Runs message item `id` ([`message_items`]) on message `mid`.
 pub fn run_message_item(host: &mut dyn RewindHost, sid: &str, mid: &str, id: &str, tx: &mut Tx) {
     match id {
-        "queue" => host.queue_pending(sid, mid),
+        "queue" => host.queue_pending(sid, mid, tx),
         "copy" => {
             if let Some(body) = message_body(host, sid, mid).or_else(|| pending_body(host, sid, mid)).or_else(|| reply_body(host, sid, mid)) {
                 tx.copy(body);
@@ -612,7 +615,7 @@ pub fn run_message_item(host: &mut dyn RewindHost, sid: &str, mid: &str, id: &st
             tx.animated();
             rewind_to(host, sid, mid, tx);
         }
-        "delete" => host.withdraw_pending(sid, mid),
+        "delete" => host.withdraw_pending(sid, mid, tx),
         _ => {}
     }
 }

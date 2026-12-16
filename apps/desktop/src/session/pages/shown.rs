@@ -15,12 +15,18 @@ impl Pages {
     /// tracking for `id` when its pagination cursors are invalidated (revert, compaction, or
     /// `400 InvalidCursorError`).
     pub(super) fn invalidate_session(&self, id: &str) {
-        let mut guard = self.shared.lock_mut();
-        let QueueState::Running(q) = &mut *guard else { return };
-        q.ready.retain(|e| e.page().key.id != id);
-        q.jobs.retain(|j| !(j.key.id == id && j.cursor.is_some() && !j.one));
-        q.failed.retain(|k, _| k.id != id);
-        q.bridge_users.remove(id);
+        let mut dropped = Vec::new();
+        {
+            let mut guard = self.shared.lock_mut();
+            let QueueState::Running(q) = &mut *guard else { return };
+            ready::evict_id(&mut q.ready, id, &mut dropped);
+            q.jobs.retain(|j| !(j.key.id == id && j.cursor.is_some() && !j.one));
+            q.failed.retain(|k, _| k.id != id);
+            q.bridge_users.remove(id);
+        }
+        if !dropped.is_empty() {
+            opencode_ui::drop_off_ui(dropped);
+        }
     }
 
     /// Whether `key` is already loaded (or live-synced + adopted), queued, or in flight at the
@@ -33,7 +39,7 @@ impl Pages {
         let QueueState::Running(q) = &*guard else { return false };
         ready::has_key(&q.ready, key, q.epoch)
             || (synced
-                && q.ready.iter().any(|e| {
+                && q.ready.entries.iter().any(|e| {
                     matches!(e, ready::ReadyEntry::Adopted(p) if p.epoch == q.epoch && p.key == *key && p.explicit_open)
                 }))
             || q.active.contains(&(q.epoch, key.clone(), None, true))
@@ -46,6 +52,13 @@ impl State {
     /// Whether session `id` currently holds `cursor` in any non-exhausted history state.
     pub(super) fn history_has_cursor(&self, id: &str, cursor: &str) -> bool {
         self.histories.has_cursor(self.server(), id, cursor)
+    }
+
+    /// Seeds `History::Exhausted` for a newly client-started session whose first message is already
+    /// in memory, so neither its initial read nor later `reload_session`s re-enter `Expanding`.
+    pub(crate) fn mark_exhausted(&mut self, id: &str) {
+        let server = self.server().to_owned();
+        let _ = self.histories.step(&server, id, HistoryEvent::Replaced { cursor: None });
     }
 
     /// Discards stored pagination cursors, gaps, held bridges, and cached pages for `id` so
@@ -91,10 +104,8 @@ impl crate::App {
     /// Requests a fresh inbox listing after `session.revert.committed` when pending items existed:
     /// non-monotonic IDs (such as automation prompts `msg_aut_*`) may sort past `to` in either
     /// direction (`opencode#68219`).
-    pub(crate) fn reread_inbox(&self, sid: &str) {
-        if let crate::Source::Live { requests: Some(r), .. } = &*self.source {
-            r.send(opencode_kit::client::Request::Inbox(sid.to_owned())).ok();
-        }
+    pub(crate) fn reread_inbox(&mut self, sid: &str) {
+        self.send_inbox_request(sid);
     }
 
     /// Resets stored pagination cursors after server-confirmed revert or compaction events and
@@ -224,17 +235,27 @@ impl crate::App {
     pub fn open_page(&mut self, id: &str, tx: &mut rune::Tx) {
         if self.queue.starts.has(id) { return; }
         if !self.transcripts.contains_key(id) { let srv = self.pages.server().to_owned(); self.pages.histories.forget(&srv, id); self.pages.gaps.remove(id); self.pages.remove_bridge(id); self.pages.cursor_recovered.remove(id); }
+        rune::Tracked::untracked(&self.pages).sync_protected_tabs(rune::Tracked::version(&self.tabs), crate::servers::runtime::active(self), rune::Tracked::untracked(&self.tabs));
         let Some(pages) = &self.pages.pool else { return };
         let has_t = self.transcripts.contains_key(id);
         let synced = has_t && self.pages.sync.live(id) && !self.launch.cold_transcripts.contains_key(id);
         let key = self.page_key(id);
         let cur_epoch = pages.epoch();
         let cached = if synced { pages.peek(id).map_or(ready::OpenCache::Miss, ready::OpenCache::Adopted) } else { pages.take_for_open(id) };
-        let fresh = matches!(&cached, ready::OpenCache::Loaded(p) if p.epoch == cur_epoch && p.key == key && p.explicit_open)
+        let fresh = matches!(&cached, ready::OpenCache::ClaimedDelivery(e) | ready::OpenCache::Cached(e) if e.page.epoch == cur_epoch && e.page.key == key && e.page.explicit_open)
             || (has_t && matches!(&cached, ready::OpenCache::Adopted(p) if p.epoch == cur_epoch && p.key == key && p.explicit_open));
         if !synced || key.updated == 0 || crate::reconnect::down(self) || !fresh { pages.request(key, true); }
         match cached {
-            ready::OpenCache::Loaded(page) => self.show_page_arc(page, tx),
+            ready::OpenCache::ClaimedDelivery(entry) => {
+                if entry.page.epoch == cur_epoch
+                    && (entry.page.explicit_open || !self.pages.sync.live(&entry.page.key.id))
+                {
+                    self.judge_sends_by_page(&entry.page.key.id, entry.messages());
+                    self.check_sends();
+                }
+                self.show_page_owned(*entry, !fresh, tx);
+            }
+            ready::OpenCache::Cached(entry) => self.show_page_owned(*entry, !fresh, tx),
             ready::OpenCache::Adopted(page) if synced => self.schedule_history(&page, tx),
             ready::OpenCache::Adopted(_) | ready::OpenCache::Miss => {}
         }
@@ -414,14 +435,29 @@ impl crate::App {
 
     pub(super) fn schedule_history(&mut self, page: &Page, tx: &mut rune::Tx) {
         let id = &page.key.id;
-        if self.route == crate::Route::here(id.clone())
-            && !page.history
-            && let Some(cursor) = &page.cursor
-        {
-            // Give the latest page its first frame before expanding history.
+        if self.route == crate::Route::here(id.clone()) && !page.history {
+            if page.cursor.is_none() {
+                // Only stamp `History::Exhausted` from an authoritative, non-empty, non-stale
+                // newest page when no newer explicit read is in flight, so cached/speculative or
+                // empty pre-prompt reads can never lock out a real server cursor arriving next.
+                let authoritative = page.explicit_open
+                    && !page.stubs.is_empty()
+                    && !crate::reconnect::down(self)
+                    && self.pages.pool.as_ref().is_none_or(|pool| page.epoch == pool.epoch() && !pool.is_fetching_newest(id))
+                    && self.page_key(id).updated <= page.key.updated;
+                if !authoritative {
+                    return;
+                }
+            }
+            // Give the latest page its first frame before expanding history, or mark short
+            // complete sessions `Exhausted` immediately once an authoritative read lands.
             let id = id.clone();
             let oldest = crate::context_window::oldest_position(&page.stubs);
-            self.step_history(&id, HistoryEvent::Latest { key: page.key.clone(), cursor, oldest, now: Instant::now() }, tx);
+            self.step_history(
+                &id,
+                HistoryEvent::Latest { key: page.key.clone(), cursor: page.cursor.as_deref(), oldest, now: Instant::now() },
+                tx,
+            );
         }
     }
 
@@ -453,21 +489,21 @@ impl crate::App {
         changed
     }
 
-    /// Adopts a `Page` popped from `pool.results` with zero-clone `Arc` unwrap, preserving full
-    /// `open_now` initialization when a restored/imported routed session lands its first page
-    /// before `read_shown_session` runs, and upgrading speculative prefetches to an explicit read.
-    pub(super) fn land_polled_page(&mut self, page: std::sync::Arc<super::Page>, tx: &mut rune::Tx) {
-        let id = page.key.id.clone();
+    /// Adopts a sole-owner `OwnedPage` delivered from `pool.results` with zero-clone move,
+    /// preserving full `open_now` initialization when a restored/imported routed session lands its
+    /// first page before `read_shown_session` runs, and upgrading speculative prefetches.
+    pub(super) fn land_polled_page(&mut self, owned: Box<super::OwnedPage>, tx: &mut rune::Tx) {
+        let id = owned.page.key.id.clone();
         let routed = self.route == crate::Route::here(id.clone());
         let had_transcript = self.transcripts.contains_key(&id);
         let needs_open = routed
-            && !page.history
+            && !owned.page.history
             && !had_transcript
             && self.opening.is_none()
             && self.live()
             && !self.queue.starts.has(&id)
             && self.launch.shown_read.as_deref() != Some(id.as_str());
-        let speculative_routed = routed && !page.explicit_open && !page.history;
+        let speculative_routed = routed && !owned.page.explicit_open && !owned.page.history;
         if needs_open {
             self.close_picker(false);
             crate::subagents::shells::set_open(self, false);
@@ -475,7 +511,7 @@ impl crate::App {
             self.launch.shown_read = Some(id.clone());
             self.open_now(&id, tx);
         }
-        self.show_page_arc(page, tx);
+        self.show_page_owned(*owned, false, tx);
         if speculative_routed
             && self.live()
             && !self.queue.starts.has(&id)
@@ -494,12 +530,23 @@ impl crate::App {
         self.begin_open(id, tx);
     }
 
-    /// Drops a `PageResult` produced under an older connection epoch before send reconciliation,
-    /// transcript merging, or error handling, while requeuing any foreground/history read still awaited.
-    pub(super) fn discard_obsolete_page(&mut self, result: super::PageOutcome, tx: &mut rune::Tx) -> bool {
-        let (id, read_of, explicit_open) = match result {
-            Ok(page) => (page.key.id.clone(), page.read_of.clone(), page.explicit_open),
-            Err((key, read_of, explicit_open, _)) => (key.id, read_of, explicit_open),
+    /// Drops a `DeliveredOutcome` produced under an older connection epoch before send
+    /// reconciliation, transcript merging, or error handling, while requeuing any foreground/history
+    /// read still awaited and unpinning obsolete `Ready` slots for normal eviction.
+    pub(super) fn discard_obsolete_delivered(&mut self, outcome: super::DeliveredOutcome, tx: &mut rune::Tx) -> bool {
+        let (id, read_of, explicit_open) = match outcome {
+            super::DeliveredOutcome::Direct(owned) => {
+                let meta = (owned.page.key.id.clone(), owned.page.read_of.clone(), owned.page.explicit_open);
+                opencode_ui::drop_off_ui(owned);
+                meta
+            }
+            super::DeliveredOutcome::Ready { slot_id, key, explicit_open, read_of } => {
+                if let Some(pool) = &self.pages.pool {
+                    pool.settle_unadopted_delivery(slot_id);
+                }
+                (key.id, read_of, explicit_open)
+            }
+            super::DeliveredOutcome::Err((key, read_of, explicit_open, _)) => (key.id, read_of, explicit_open),
         };
         match read_of {
             super::bridge::ReadOf::Newest => {
@@ -511,17 +558,27 @@ impl crate::App {
                     && let Some(pages) = &self.pages.pool
                 {
                     pages.request(self.page_key(&id), true);
+                } else if explicit_open
+                    && !crate::reconnect::down(self)
+                    && !self.queue.starts.has(&id)
+                    && self.transcripts.contains_key(&id)
+                    && self.transcript_edits.has_unhealed_gap(&id)
+                {
+                    self.reload_session(&id);
                 }
                 false
             }
             super::bridge::ReadOf::Before(cursor) => {
                 if self.pages.bridges.get(&id).is_some_and(|h| h.awaits(&cursor)) {
                     self.pages.remove_bridge(&id);
-                    let is_active = self.route == crate::Route::here(id.clone());
-                    if is_active && !crate::reconnect::down(self) && !self.queue.starts.has(&id)
-                        && let Some(pages) = &self.pages.pool
-                    {
-                        pages.request(self.page_key(&id), true);
+                    if let Some(pages) = &self.pages.pool {
+                        pages.evict_ready(&id);
+                    }
+                    let relevant = self.route == crate::Route::here(id.clone())
+                        || self.opening.as_ref().is_some_and(|o| o.id == id)
+                        || self.transcripts.contains_key(&id);
+                    if relevant && !crate::reconnect::down(self) && !self.queue.starts.has(&id) {
+                        self.reload_session(&id);
                     }
                 }
                 self.step_history(&id, super::machines::HistoryEvent::Discarded { sent: &cursor, now: rune::time::Instant::now() }, tx)

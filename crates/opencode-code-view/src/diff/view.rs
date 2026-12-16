@@ -27,6 +27,10 @@ const NAME_TY: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04).
 const PATH_TY: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04).features("'tnum' 1, 'lnum' 1");
 const COUNT_TY: TextStyle = TextStyle::new(11.0, 440.0).lh(11.0).tracking(0.05);
 
+/// Maximum rows allowed for eager non-virtualized `whole(true)` layout; larger diffs stay
+/// virtualized against a bounded scroll viewport so 5,000-line diffs never mount eagerly.
+pub const MAX_WHOLE_ROWS: usize = 256;
+
 /// Default per-file header chrome (`session-review-v2-file-header`, 33 tall with its bottom rule).
 pub fn default_file_header(p: &Pal, path: &str, status: FileStatus, adds: usize, dels: usize) -> El {
     let (letter, color) = match status { FileStatus::Added => ("A", p.diff.add_text), FileStatus::Deleted => ("D", p.diff.del_text), _ => ("M", p.info) };
@@ -78,7 +82,7 @@ impl<S: 'static> DiffViewer<S> {
             .syntax_theme(p.syntax.syntax(SyntaxTheme::from_kit(&k), p.diff_add, p.diff_del))
             .code_font(TextStyle::new(13.0, 440.0).mono().lh(LINE_H))
             .fold_row(FoldRow::LineInfo).labels(diff_label)
-            .sticky_headers(sticky_cap).whole(self.whole && wrap)
+            .sticky_headers(sticky_cap).whole(self.whole && wrap && st.row_count() <= MAX_WHOLE_ROWS)
             .header_height(if hide_hdr { 0.0 } else { HEADER_H })
             .scroll_bar_styled(crate::scroll_bar(p))
             .marks(move |s: &S, f, at| (mg)(s).find_marks(f, at));
@@ -270,6 +274,20 @@ fn patch_drag(file: &FileDiff) -> Option<rune::DragItem> { Some(rune::DragItem::
 
 // --- Narrow Review outer-scroll flattened virtual row renderer ---
 
+#[inline]
+fn fmt_u32(mut n: u32, buf: &mut [u8; 16]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
 fn flat_offset(doc: &DiffDocState) -> usize { usize::from(doc.hide_file_headers && doc.row_meta(0).is_some_and(|m| m.kind == DiffRowKind::FileHeader)) }
 pub fn row_count(doc: &DiffDocState) -> usize { doc.row_count().saturating_sub(flat_offset(doc)) }
 pub fn row_key_into<'a>(doc: &DiffDocState, i: usize, buf: &'a mut [u8; 32]) -> Option<&'a str> { state_row_key_into(doc, i + flat_offset(doc), buf) }
@@ -336,9 +354,9 @@ impl<S: 'static> DiffRowRenderer<S> {
                 let (path, (side, line_no)) = (file.path(), match (meta.old_line, meta.new_line) { (Some(o), None) => (Side::Old, Some(o)), (_, n) => (Side::New, n) });
                 let sel = row_in_selection(doc, meta.file, idx);
                 let commented = self.notes.as_ref().is_some_and(|n| line_no.is_some_and(|ln| n.commented(s, path, side, ln)));
-                let nver = self.notes.as_ref().map(|n| (n.version(s, path), n.plus_quiet(s)));
+                let nver = self.notes.as_ref().map(|n| (n.version(s, path), n.plus_quiet_on(s, path)));
                 let hl_ver = line_no.map_or(0, |n| doc.syntax.line_version(meta.file, LineRef::new(side, n)));
-                memo(&key, (self.viewer_key.as_str(), self.look.version, locale, doc.rev(), sel, commented, nver, hl_ver), || {
+                memo(&key, (self.viewer_key.as_str(), self.look.version, locale, doc.rev(), doc.wrap(), sel, commented, nver, hl_ver), || {
                     build_narrow_line(self, s, doc, path, meta, idx, raw, gutter, side, line_no, sel || commented)
                 })
             }
@@ -378,18 +396,28 @@ fn build_narrow_line<S: 'static>(
     let ((kind, line_text, changes, no_nl), l) = (resolve_unified_line(doc, meta, side, line_no), &r.look);
     let tint = match kind { LineKind::Added => Some(&l.add), LineKind::Removed => Some(&l.del), LineKind::Context => None };
     let (bg, fg) = (if selected { l.selected } else { tint.map_or(l.bg, |t| t.line) }, if selected { l.selected_number } else { tint.map_or(l.faint, |t| t.number) });
+    let mut num_buf = [0u8; 16];
     let mut num = row().key("nn").w(gutter).min_h(LINE_H).self_stretch().pr(l.adv).justify_end().items_start()
         .children(tint.map(|t| el().key("bar").absolute(0.0, 0.0).w(BAR_W).h_full().fill(t.bar)))
-        .children(line_no.map(|n| text(n.to_string()).font(l.mono).color(fg)));
+        .children(line_no.map(|n| text(fmt_u32(n, &mut num_buf)).font(l.mono).color(fg)));
     if let Some(at) = line_no.map(|n| LineRef::new(side, n)) { num = bind_narrow_drag(num, r.get_mut.clone(), r.notes.clone(), meta.file, idx, at, path.to_owned()); }
     let hl = line_no.map_or_else(Default::default, |n| doc.line_highlights(meta.file, LineRef::new(side, n), line_text));
-    let bgs: Vec<_> = tint.map_or_else(Vec::new, |t| changes.iter().cloned().map(|rg| (rg, t.word)).collect());
-    let (shown, spans) = expand_tabs(line_text, l.spans(line_text.len(), &hl.runs, &bgs, tint.map(|t| (t.word, t.word_text))));
-    let mut ct = rich(shown, spans).font(l.mono).color(l.plain).span_radius(3.0).w_full().wrap_anywhere().selectable(true).selection_color(l.selection);
+    let has_word_bgs = tint.is_some() && !changes.is_empty();
+    let mut ct = if !has_word_bgs && let Some(cspans) = l.color_spans(line_text.len(), &hl.runs, &[], None) {
+        let (shown, cspans) = crate::expand_tabs_color_cow(line_text, cspans);
+        if cspans.is_empty() { text(shown) } else { text(shown).color_spans_shared(Rc::from(cspans)) }
+    } else {
+        let bgs: Vec<_> = tint.map_or_else(Vec::new, |t| changes.iter().cloned().map(|rg| (rg, t.word)).collect());
+        let (shown, spans) = expand_tabs(line_text, l.spans(line_text.len(), &hl.runs, &bgs, tint.map(|t| (t.word, t.word_text))));
+        rich(shown, spans)
+    }.font(l.mono).color(l.plain).span_radius(3.0).selectable(true).selection_color(l.selection);
+    let wrap = doc.wrap();
+    ct = if wrap { ct.w_full().wrap_anywhere() } else { ct.single_line() };
     if let Some(n) = line_no { ct = ct.key(crate::notes::text_key(meta.file, Some(side), n)); }
-    let code = col().key("code").grow(1.0).min_w(0.0).px(l.adv).child(ct).children(no_nl.then(|| text(opencode_i18n::t!("rune.diff.noNewline")).font(l.mono).color(l.plain).opacity(0.6).key("eof")));
+    let mut code = col().key("code").grow(1.0).px(l.adv).child(ct).children(no_nl.then(|| text(opencode_i18n::t!("rune.diff.noNewline")).font(l.mono).color(l.plain).opacity(0.6).key("eof")));
+    if wrap { code = code.min_w(0.0); }
     let mut line_el = row().w_full().min_h(LINE_H).items_start().fill(bg).child(num).child(code);
-    if let (Some(nc), Some(ln)) = (&r.notes, line_no) && !nc.plus_quiet(s) {
+    if let (Some(nc), Some(ln)) = (&r.notes, line_no) && !nc.plus_quiet_on(s, path) {
         let (nc, po) = (nc.clone(), path.to_owned());
         line_el = line_el.hover_group().child(crate::notes::plus_button(&r.pal, gutter, opencode_i18n::t!("ui.lineComment.submit"), move |s: &mut S, tx: &mut Tx| nc.plus(s, &po, Some(side), ln, tx)));
     }

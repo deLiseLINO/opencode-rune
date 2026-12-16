@@ -9,10 +9,10 @@ use rune::{KeyEvent, Tx};
 
 use crate::App;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::plugin_host::Overlay;
+use crate::plugin_host::{Overlay, app_half};
 use crate::plugin_host::{
-    app_half, bump, dialog_view_in, dormant, memory, native, popover_view, requests, runtime,
-    services, trust_dialog, ui, window_overlay_slots,
+    bump, dialog_view_in, dormant, memory, native, popover_view, requests, runtime, services,
+    trust_dialog, ui, window_overlay_slots,
 };
 
 /// Esc closes the open plugin popover (stepping back from Site settings view 2 to view 1 first).
@@ -120,9 +120,11 @@ pub fn dialog_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn on_app_before_quit(app: Option<&App>) { app_half::before_quit(app); }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn finish_app_quit() { app_half::finish_quit(None); }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn on_host_window_closed(remaining: usize) { services::app_meta::push_host_window_closed(remaining); bump(); }
 pub fn workspace_removed(server: &str, directory: &str) {
     if !directory.is_empty() { services::app_meta::push_workspace_removed(server.to_owned(), directory.to_owned()); bump(); }
@@ -163,6 +165,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
             .schedule(crate::tick::stage::REACT_PANELS, "plugin_host.inspector.poll", ui::inspector::poll)
             .after("panels.poll");
         builder.register_slot(&services::app_meta::WINDOW_VISIBILITY);
+        #[cfg(not(target_arch = "wasm32"))]
         builder.register_slot(&runtime::lifecycle::WINDOW_DISPOSE);
         builder.register_slot(&runtime::lifecycle::BADGE_SCOPE_STAMP);
         builder.register_slot(&runtime::poll_state::PLUGIN_POLL_STATE);

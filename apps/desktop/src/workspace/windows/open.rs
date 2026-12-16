@@ -1,20 +1,33 @@
 //! Opening windows: every window saved at the last quit at launch (Desktop's `restore`), and a
 //! new one in the running app (`window.new`, a torn-out tab).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 
+#[cfg(not(target_arch = "wasm32"))]
 use session_view::composer::mode::Mode;
 
-use rune::{AppSpec, Display, WindowHandle, WindowSpec};
+use rune::WindowHandle;
+#[cfg(not(target_arch = "wasm32"))]
+use rune::{AppSpec, Display, WindowSpec};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::Window;
+#[cfg(not(target_arch = "wasm32"))]
 use super::peer;
+#[cfg(not(target_arch = "wasm32"))]
+use super::register;
+#[cfg(not(target_arch = "wasm32"))]
 use super::store::{self, Frame};
-use super::{Window, register};
+use crate::App;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::Route;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::tabs::Tab;
-use crate::{App, Route};
 
 /// What a window opened from another starts with: the tabs it moves, each with its server, and
 /// their drafts. It shows them at once from their servers' shared copies (`servers::runtime`).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Seed {
     pub tabs: Vec<Tab>,
     pub route: Route,
@@ -26,6 +39,7 @@ pub struct Seed {
     default_dir: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Seed {
     /// `tabs` (with their drafts) moving out of `s` into the new window, `route` showing, in
     /// `s`'s session data.
@@ -43,6 +57,7 @@ impl Seed {
 
 impl App {
     /// The window's first state: its saved tabs and page, then what its opener gave it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new_in(mut w: Window) -> App {
         let seed = w.seed.take();
         let settings_target = w.settings_target.take();
@@ -56,6 +71,7 @@ impl App {
         app
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn plant(&mut self, seed: Seed) {
         *self.default_dir = seed.default_dir;
         *self.tabs = seed.tabs;
@@ -77,6 +93,7 @@ impl App {
     }
 
     /// Draft `id`'s mode, the open one's from the composer (or its stashed queue-edit mode).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn draft_mode(&self, id: &str) -> Mode {
         if let Some((_, _, mode)) = self.active_queue_edit_stash(id) {
             return mode;
@@ -109,10 +126,12 @@ pub fn opened() -> usize {
 
 /// The displays the launch found, which a window reopened later fits its frame to (Rune tells
 /// the displays only to the launch).
+#[cfg(not(target_arch = "wasm32"))]
 static DISPLAYS: std::sync::Mutex<Vec<Display>> = std::sync::Mutex::new(Vec::new());
 
 /// Where a window saved at `f` opens now: [`super::placement::fit`] on the launch's displays,
 /// or `f` as it is without them.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn refit(f: Frame) -> Option<Frame> {
     let displays = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
     if displays.is_empty() {
@@ -123,6 +142,7 @@ pub(super) fn refit(f: Frame) -> Option<Frame> {
 
 /// Scale of the display `frame` opens on, else the primary display's, before the OS window exists
 /// (or on Wayland, where `WindowHandle::placement` hides positions).
+#[cfg(not(target_arch = "wasm32"))]
 fn display_scale(frame: Option<&Frame>) -> Option<f32> {
     let displays = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
     let bounds = |d: &Display| [d.position.0, d.position.1, d.size.0 as i32, d.size.1 as i32];
@@ -194,9 +214,17 @@ pub fn launch() {
 }
 
 /// New Window: another window of this app, on the same server, showing Home (Desktop's
-/// `window.new`, a fresh window id with nothing saved).
+/// `window.new`, a fresh window id with nothing saved). Browsers run single-window.
 pub fn new_window(s: &App) -> Option<WindowHandle> {
-    open(s, Window::new(store::new_id(), false), None, false)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        open(s, Window::new(store::new_id(), false), None, false)
+    }
 }
 
 /// Opens (or focuses and navigates) the singleton popped-out Settings window
@@ -237,6 +265,7 @@ pub fn open_settings_window(s: &App, page: crate::settings::pages::Page, server:
 
 /// Opens `w` beside the open ones: at `frame` (else where the system puts a new window), and
 /// `inactive`, without taking focus from the window the user works in.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open(s: &App, w: Window, frame: Option<Frame>, inactive: bool) -> Option<WindowHandle> {
     if !s.persists() || s.window.id.is_empty() {
         return None;
@@ -252,6 +281,7 @@ pub(super) fn open(s: &App, w: Window, frame: Option<Frame>, inactive: bool) -> 
 }
 
 /// Window `w`'s spec: the app, at `frame` when it has one.
+#[cfg(not(target_arch = "wasm32"))]
 fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
     w.placement.set(super::placement::Placement::opening(frame.as_ref()));
     w.scale = display_scale(frame.as_ref()).unwrap_or(0.0);
@@ -321,6 +351,8 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             crate::files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            crate::launch::update_ready::signal_first_frame_ready();
             crate::appearance::confirm_renderer_frame(rt.state.active_renderer(), rt.render_tier());
             if let Some(hz) = display_hz.get() {
                 rt.state.set_display_hz(hz);
@@ -365,6 +397,7 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
                     crate::plugin_host::aux_windows::show_all(s);
                 }
                 s.taskbar_focused();
+                crate::notifications::seen_routed(s);
             }
         })
         // On non-macOS, closing the last window quits the app: hold the first quit once to tell
@@ -379,16 +412,32 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
         // Quitting (File > Quit, the Quit command) installs a ready update on the way out too, as
         // closing the last window does; the second call of the two does nothing.
         .on_quit(|s, _| {
+            if s.window.quit_closed {
+                // Closing the last window on Linux/Windows already ran quit teardown in `.on_close`
+                // and kept this window as `Life::Kept`; persist the final window list and complete
+                // `quit_saved` without repeating sidecar/plugin/scheduler teardown on a closed window.
+                s.save_quit_window_ids();
+                crate::windows::quit_saved(&s.window.id);
+                return;
+            }
             if !s.window.is_settings() {
                 crate::plugin_host::on_app_before_quit(Some(s));
                 crate::background_notice::on_quit(s);
-                // Before the state is saved: stop any in-flight engine download and shut down any
-                // live browser sidecar (bounded flush) so CEF exits immediately instead of lingering
-                // for `RECONNECT_GRACE`.
+                // Before the state is saved: stop any in-flight engine download and either detach
+                // cleanly on an update relaunch (keeping the sidecar alive through
+                // `RECONNECT_GRACE` so the replacement app reuses it) or shut down any live
+                // browser sidecar so CEF exits immediately on normal quit / install-on-quit.
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     browser_pane::installer::quit();
-                    s.workspace_panes.browser.host.shutdown_sidecar();
+                    if crate::updater::handoff_quit() && !crate::updater::installs_on_quit() {
+                        s.workspace_panes.browser.host.preserve_sidecar_for_relaunch();
+                    } else {
+                        s.workspace_panes.browser.host.shutdown_sidecar();
+                    }
+                    if let Ok(mut h) = s.workspace_panes.browser.history.try_borrow_mut() {
+                        *h = None;
+                    }
                 }
             }
             crate::plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
@@ -403,10 +452,20 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             let is_quit = !s.window.is_settings() && (rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows()));
             if is_quit {
                 crate::plugin_host::on_app_before_quit(Some(s));
+                crate::background_notice::on_quit(s);
+                #[cfg(not(target_arch = "wasm32"))]
+                browser_pane::installer::quit();
             }
             #[cfg(not(target_arch = "wasm32"))]
             if !s.window.is_settings() && (is_quit || !s.other_windows()) {
-                s.workspace_panes.browser.host.shutdown_sidecar();
+                if is_quit && crate::updater::handoff_quit() && !crate::updater::installs_on_quit() {
+                    s.workspace_panes.browser.host.preserve_sidecar_for_relaunch();
+                } else {
+                    s.workspace_panes.browser.host.shutdown_sidecar();
+                }
+                if let Ok(mut h) = s.workspace_panes.browser.history.try_borrow_mut() {
+                    *h = None;
+                }
             }
             crate::plugin_host::dispose_window(
                 s,
@@ -421,7 +480,13 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             s.plugins.restarts.cancel_all();
             let scheduler = s.kernel.scheduler.clone();
             scheduler.run_close(s);
+            if is_quit {
+                crate::notifications::quitting(s);
+            }
             s.save_on_close();
+            if is_quit {
+                s.window.quit_closed = true;
+            }
         })
         .on_rest(crate::App::rest);
     let mut spec = WindowSpec::from_app(format!("window-{id}"), app)

@@ -4,10 +4,10 @@ pub use opencode_feature_projects::*;
 
 use opencode_kernel::{CommandEntry, EscapeLayer, Feature, KernelBuilder, OverlayRegistration, Slot};
 use opencode_kit::client::{Request, Server};
-use opencode_kit::model::{LocationInfo, Project, SessionInfo, Transcript};
+use opencode_kit::model::{LocationInfo, Project, SessionInfo};
 use opencode_kit::servers::{Route as KitRoute, ServerKey};
 use opencode_servers::ServerConn;
-use rune::{FileDialogOptions, Tx};
+use rune::{FileDialogOptions, Tracked, Tx};
 
 use crate::pickers::PickerHost as _;
 use crate::{App, Route, Source};
@@ -48,9 +48,11 @@ impl ProjectsHost for App {
     );
 
     fn ensure_transcript(&mut self, session_id: &str) {
-        self.transcripts
-            .entry(session_id.to_owned())
-            .or_insert_with(|| Transcript::new(session_id.to_owned(), Vec::new()));
+        if self.live() || Tracked::untracked(&self.transcripts).contains_key(session_id) {
+            return;
+        }
+        self.transcript_edits
+            .edit_or_insert(&mut self.transcripts, session_id, |_, _| (None, ()));
     }
 
     fn default_selection(&self) -> DefaultSelection {
@@ -63,8 +65,21 @@ impl ProjectsHost for App {
     }
 
     fn current_tab(&self) -> Option<TabSummary> {
-        let uid = App::current_tab(self)?;
-        self.tab(&uid).map(crate::tabs::Tab::summary)
+        let tab = match &*self.route {
+            Route::Draft(id) => self.tabs.iter().find(|t| t.id == *id),
+            Route::Session { id, server } => {
+                let root = if *server == *crate::servers::runtime::active(self) {
+                    self.panel_root(id)
+                } else {
+                    self.root_of(id)
+                };
+                self.tabs
+                    .iter()
+                    .find(|t| t.id == root && !t.is_draft() && t.server == *server)
+            }
+            Route::Home | Route::Automations => None,
+        };
+        tab.map(crate::tabs::Tab::summary)
     }
 
     fn restore_project_tab_uid(&self) -> Option<String> {
@@ -243,20 +258,23 @@ impl ProjectsHost for App {
         );
     }
 
-    fn open_draft_in(&mut self, server: &ServerKey, directory: &str, _tx: &mut Tx) {
+    fn open_draft_in(&mut self, server: &ServerKey, directory: &str, tx: &mut Tx) {
         let dir = clean_dir(directory);
         if let Route::Draft(id) = &*self.route
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *id)
         {
+            let draft_id = tab.id.clone();
             tab.server = server.clone();
             crate::servers::runtime::switch(self, server);
             self.set_draft_dir(dir);
             self.save_tabs();
+            crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
             return;
         }
         crate::servers::runtime::switch(self, server);
         *self.default_dir = dir;
-        self.open_draft_tab();
+        let draft_id = self.open_draft_tab();
+        crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
     }
 
     fn session_location_picked(&mut self, attempt: rune::machine::Attempt, directory: Option<String>, tx: &mut Tx) {
@@ -268,7 +286,11 @@ impl ProjectsHost for App {
     }
 
     fn open_session_now(&mut self, id: &str, tx: &mut Tx) {
-        self.open_now(id, tx);
+        if self.live() {
+            self.open(id, tx);
+        } else {
+            self.open_now(id, tx);
+        }
     }
 
     fn spawn_job(&mut self, job: ProjectsJob) {
@@ -281,14 +303,14 @@ impl ProjectsHost for App {
             }
             ProjectsJob::Remote { server, request } => {
                 let deliver = self.deliverer();
-                crate::plugin_host::tasks::run(move || {
+                crate::plugin_host::tasks::run_foreground(move || {
                     let reply = execute_remote(&server, request);
                     deliver(Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)));
                 });
             }
             ProjectsJob::Local { home, start, request } => {
                 let deliver = self.deliverer();
-                crate::plugin_host::tasks::run(move || {
+                crate::plugin_host::tasks::run_foreground(move || {
                     let reply = execute_local(home, start, request);
                     deliver(Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)));
                 });
@@ -541,6 +563,7 @@ impl Feature<App> for ProjectsFeature {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("remote-folders", |s| remote_picker::open_preview(s)),
 ]);

@@ -1,7 +1,10 @@
+#[cfg(not(target_arch = "wasm32"))]
 use opencode_kit::model::Message;
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 use crate::{App, Route};
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) fn open_scene(s: &mut App) {
     opencode_ui::readability::reset_table_look();
     let id = s.fixture_run.fixture["open"].as_str().map(str::to_owned).or_else(|| s.sessions.first().map(|x| x.id.to_string()));
@@ -10,11 +13,13 @@ pub(crate) fn open_scene(s: &mut App) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_settled(s: &mut App) {
     open_scene(s);
     s.finish_stream();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn busy_scene(s: &mut App) {
     open_settled(s);
     if let Route::Session { id, .. } = (*s.route).clone() {
@@ -26,16 +31,19 @@ pub(crate) fn busy_scene(s: &mut App) {
 }
 
 /// Shows the scene in side tabs rather than Desktop's default top tabs.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn side_tabs(s: &mut App) {
     s.settings.tab_layout = crate::layout_state::TabLayout::Vertical;
     *s.layout = crate::layout_state::Shell::at_rest(s.settings.tab_layout);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn open_side_tabs(s: &mut App) {
     open_settled(s);
     side_tabs(s);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn open_consolidated_list(s: &mut App) {
     open_settled(s);
     s.settings.sidebar_organize = crate::settings::Organize::Consolidated;
@@ -45,6 +53,7 @@ fn open_consolidated_list(s: &mut App) {
 
 /// Ensures each `(id, title, created, updated)` child session exists under `parent` (inheriting
 /// its project and directory, falling back to `default_dir`) and marks it running when `running`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn seed_subagents(
     s: &mut App,
     parent: &str,
@@ -78,11 +87,12 @@ pub(crate) fn seed_subagents(
 }
 
 /// A named scene: `--snap SCENE` and `--list-scenes`.
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) type Scene = (&'static str, fn(&mut App));
 
 /// The app's scenes in the order `--list-scenes` shows them. One not named here goes after these, by
 /// module path.
-#[cfg(not(all(target_arch = "wasm32", feature = "web-preview")))]
+#[cfg(not(target_arch = "wasm32"))]
 const ORDER: &[&str] = &[
     "home",
     "no-server",
@@ -102,7 +112,10 @@ const ORDER: &[&str] = &[
     "settings",
     "settings-sidebar-closed",
     "question",
+    "question-custom-multiline",
     "question-composer",
+    "question-composer-multiline",
+    "question-composer-many",
     "question-morph",
     "question-long",
     "sidebar-closed",
@@ -110,10 +123,12 @@ const ORDER: &[&str] = &[
     "tab-overflow",
     "status",
     "tab-badges",
+    "quote-long-selector",
     "demo",
 ];
 
 /// Opens the built-in fixture session and queues its live streaming turn for playback.
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) fn streaming_scene(s: &mut App) {
     open_scene(s);
     // Playback starts on the first poll.
@@ -122,19 +137,22 @@ pub(crate) fn streaming_scene(s: &mut App) {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) fn all() -> Vec<Scene> {
     #[cfg(all(target_arch = "wasm32", feature = "web-preview"))]
     {
         vec![("streaming", streaming_scene)]
     }
-    #[cfg(not(all(target_arch = "wasm32", feature = "web-preview")))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
         crate::stories::ordered(rune_register::collect(&SCENE_LIST), ORDER, |s| s.0)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::slice!(pub(crate) SCENE_LIST: Scene);
 
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(SCENE_LIST: Scene = [
     ("home", |_| {}),
     ("session", open_settled),
@@ -230,6 +248,54 @@ rune_register::register!(SCENE_LIST: Scene = [
         open_settled(s);
         for e in s.fixture_run.fixture["status_events"].as_array().cloned().unwrap_or_default() {
             s.fixture_run.playback.push_back((e["t"].as_f64().unwrap_or(0.0), e["type"].as_str().unwrap_or("").into(), e["data"].clone()));
+        }
+    }),
+    // User bubble with normal wrapping prose plus a long browser "Select element" note selector
+    // and a long file line reference (#4041): both references truncate cleanly inside the bubble.
+    ("quote-long-selector", |s| {
+        open_settled(s);
+        let id = crate::stories::sid(s);
+        let msg_id = "msg_quote_long_selector";
+        let selector = r#"div.tp-x.3.py-2\.5 > div.flex.items-center > a.p-1\.5.min-w-\[44px\] > span.material-symbols-outlined"#;
+        opencode_kit::model::set_user_comments(
+            msg_id,
+            vec![
+                opencode_kit::model::NoteComment {
+                    origin: "browser".into(),
+                    label: "Selected element".into(),
+                    title: Some(selector.into()),
+                    subtitle: Some("http://localhost:3000/dashboard".into()),
+                    icon: Some("select-element".into()),
+                    subject: format!("element `{selector}`"),
+                    comment: "Center the icon vertically inside this button and keep the 44px tap target.".into(),
+                    ..Default::default()
+                }
+                .into(),
+                opencode_kit::model::FileComment {
+                    path: "packages/session-ui/src/components/navigation/header_action_toolbar_button_layout.tsx".into(),
+                    lines: Some((118, 142)),
+                    comment: "Keep the icon alignment consistent with the toolbar button styles.".into(),
+                    ..Default::default()
+                }
+                .into(),
+            ],
+        );
+        if let Some(t) = s.transcripts.get_mut(&id) {
+            t.messages = vec![
+                Message::User {
+                    id: msg_id.into(),
+                    text: "Normal paragraph text in the same user bubble wraps cleanly across multiple lines while the attached browser element selector and file reference below truncate inside the bubble width.".into(),
+                },
+                Message::Assistant(opencode_kit::model::Assistant {
+                    id: "msg_quote_long_selector_reply".into(),
+                    completed: Some(1).into(),
+                    parts: vec![opencode_kit::model::Part::Text {
+                        text: "Updated the button alignment and verified the 44px minimum target size.".into(),
+                    }]
+                    .into(),
+                    ..Default::default()
+                }),
+            ];
         }
     }),
 ]);

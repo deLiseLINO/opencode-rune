@@ -98,6 +98,12 @@ pub trait Platform: Send + Sync + 'static {
         None
     }
 
+    /// Whether a staged update is still present after an install failure (false when a corrupt
+    /// or tampered staged bundle was invalidated and deleted, so the machine leaves `Ready`).
+    fn has_staged(&self) -> bool {
+        true
+    }
+
     /// An install error an out-of-process helper recorded since the last run, taken once.
     fn take_last_error(&self) -> Option<String> {
         None
@@ -110,8 +116,8 @@ pub trait Platform: Send + Sync + 'static {
 pub fn make(exe: &Path, version: &str, build_channel: &str, updates: PathBuf) -> Option<Arc<dyn Platform>> {
     #[cfg(target_os = "macos")]
     {
-        let _ = (version, build_channel);
-        super::mac::platform(exe, updates).map(|p| Arc::new(p) as Arc<dyn Platform>)
+        let _ = version;
+        super::mac::platform(exe, build_channel, updates).map(|p| Arc::new(p) as Arc<dyn Platform>)
     }
     #[cfg(windows)]
     {

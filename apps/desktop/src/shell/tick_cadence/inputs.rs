@@ -35,7 +35,10 @@ pub(crate) fn capture_idle_activity(s: &App) -> IdleActivity {
         find: slot_is(sl, &crate::find::FIND, |f| f.is_open()),
         model_picker: s.composer_ext.pickers.open() == Some(crate::pickers::Kind::Model),
         dictation: crate::dictation::needs_poll(s),
+        #[cfg(not(target_arch = "wasm32"))]
         egg: slot_is(sl, &crate::egg::EGG, |e| e.live.is_some()) || crate::egg::sound::capturing(),
+        #[cfg(target_arch = "wasm32")]
+        egg: false,
         hover_prefetch: slot_is(sl, &crate::session::pages::HOVER_PREFETCH, |hp| hp.is_pending()),
     }
 }
@@ -47,8 +50,8 @@ pub(crate) fn files_has_pending_work(s: &App) -> bool {
         || crate::surfaces::files::pdf::has_pending_work(s)
         || s.kernel
             .slots
-            .try_untracked(&crate::files::FILES)
-            .is_some_and(crate::files::FilesPane::has_pending_work)
+            .try_tracked(&crate::files::FILES)
+            .is_some_and(|t| Tracked::untracked(t).has_pending_work_versioned(Tracked::version(t)))
 }
 
 /// O(1) untracked structural stamp that escalates `PollMode::Quiet` immediately to `Full` on any
@@ -71,7 +74,7 @@ fn slot_ver<T: 'static>(
 }
 
 #[inline]
-fn str_hash(s: Option<&str>) -> u64 {
+pub(super) fn str_hash(s: Option<&str>) -> u64 {
     let Some(s) = s else { return 0 };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {

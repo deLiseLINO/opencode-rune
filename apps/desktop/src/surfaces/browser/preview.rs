@@ -9,8 +9,8 @@
 //!   `Connecting`, never falling back to `file://`, and never sending `OpenTab("about:blank")`).
 //! - Answer `EngineMsg::PreviewFetch` on a bounded worker pool (8 workers, 64 global slots,
 //!   16/tab RAII permit, `catch_unwind`) using strictly the tab's bound owning session `Server`
-//!   handle (`max_redirects(0)`, `Accept-Encoding: identity`, 15 s header / 30 s read / 120 s
-//!   global timeouts, immediate socket shutdown via `PreviewAbort`, bounded chunk back-pressure,
+//!   handle (`max_redirects(0)`, `Accept-Encoding: identity`, 15 s header / 30 s per-read
+//!   streaming timeouts, immediate per-request & per-tab socket shutdown via `PreviewAbort`, bounded chunk back-pressure,
 //!   exact status/length/range checks, single-encoded remote paths, and generation-guarded errors).
 
 mod fetch;
@@ -23,6 +23,7 @@ use browser_pane::policy::preview::{
     is_workspace_scheme, local_display_url, parse_prefixed_path, preview_allowed,
     preview_path_valid, relative_to_root, root_is_windows, workspace_prefix,
 };
+use browser_pane::protocol::RemoteScope;
 use browser_pane::{EngineStatus, PreviewSpec};
 use opencode_kit::client::PreviewAbort;
 use opencode_servers::ServerKey;
@@ -132,7 +133,8 @@ impl App {
             let Some(rel) = parse_prefixed_path(trimmed, &prefix, root_is_windows(&dir)) else {
                 return PreviewTarget::Refused("browser.address.workspace");
             };
-            return self.resolve_remote_workspace_target(sid, &rel, allow_hidden_entry);
+            let suffix = trimmed.find(['?', '#']).map(|i| &trimmed[i..]).unwrap_or("");
+            return self.resolve_remote_workspace_target(sid, &rel, suffix, allow_hidden_entry);
         }
         if browser_pane::policy::is_file_scheme(trimmed) {
             let roots = self.browser_file_roots(sid);
@@ -188,6 +190,16 @@ impl App {
         rel_path: &str,
         agent: bool,
     ) -> PreviewTarget {
+        self.resolve_workspace_file_target_with_suffix(sid, rel_path, "", agent)
+    }
+
+    pub(crate) fn resolve_workspace_file_target_with_suffix(
+        &self,
+        sid: &str,
+        rel_path: &str,
+        suffix: &str,
+        agent: bool,
+    ) -> PreviewTarget {
         let norm = rel_path.replace('\\', "/");
         let rel = norm.trim_start_matches('/');
         let allow_hidden_entry = !agent;
@@ -202,19 +214,20 @@ impl App {
             {
                 return PreviewTarget::Refused("browser.address.workspace");
             }
-            let display_url = local_display_url(&root, rel, "");
+            let display_url = local_display_url(&root, rel, suffix);
             return PreviewTarget::Preview {
                 display_url,
                 spec: PreviewSpec::Local { root, document: rel.to_owned() },
             };
         }
-        self.resolve_remote_workspace_target(sid, rel, allow_hidden_entry)
+        self.resolve_remote_workspace_target(sid, rel, suffix, allow_hidden_entry)
     }
 
     fn resolve_remote_workspace_target(
         &self,
         sid: &str,
         rel: &str,
+        suffix: &str,
         allow_hidden_entry: bool,
     ) -> PreviewTarget {
         if let Some(broad) = self.broad_workspace_refusal(Some(sid)) {
@@ -229,15 +242,45 @@ impl App {
             return PreviewTarget::Refused("browser.address.workspace");
         }
         let prefix = workspace_prefix(sid);
-        let display_url = format!("{prefix}{}", encode_rel_path(rel));
+        let display_url = format!("{prefix}{}{suffix}", encode_rel_path(rel));
         PreviewTarget::Preview {
             display_url,
             spec: PreviewSpec::Remote {
                 root: dir,
                 session_prefix: prefix,
                 document: rel.to_owned(),
+                scope: RemoteScope::Workspace,
             },
         }
+    }
+
+    /// Clicked reports use the same server and parent/name split as Files
+    /// (features/files/src/data.rs), even on the local sidecar. Never add their parent
+    /// to the browser's roots or let a pasted URL or a tool request mint this grant.
+    pub(crate) fn outside_html_preview(&self, sid: &str, path: &str) -> Option<(String, PreviewSpec)> {
+        let root = opencode_kit::path::parent(path);
+        let document = opencode_kit::path::basename(path);
+        let windows = root_is_windows(root);
+        if !self.opens_as_page(path)
+            || !opencode_kit::path::is_absolute(path)
+            || browser_pane::policy::is_unc_or_device_path_for(path, windows)
+            || !preview_path_valid(document, windows)
+            || !preview_allowed(root, document, document, true, None)
+            || (!self.use_mock_browser() && self.preview_server_for(Some(sid)).is_none())
+        {
+            return None;
+        }
+        // A distinct display authority keeps "Show source" and address-bar navigation
+        // from resolving this basename against an unrelated file in the workspace.
+        let session_prefix = workspace_prefix("outside");
+        let display_url = format!("{session_prefix}{}", encode_rel_path(document));
+        let spec = PreviewSpec::Remote {
+            root: root.to_owned(),
+            session_prefix,
+            document: document.to_owned(),
+            scope: RemoteScope::Document,
+        };
+        Some((display_url, spec))
     }
 
     /// Opens a workspace HTML/file preview tab (local or remote) in its own isolated context.

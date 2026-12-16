@@ -17,8 +17,14 @@ use std::time::Duration;
 #[cfg(target_arch = "wasm32")]
 use ureq_web as ureq;
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ENTRIES: usize = 256;
+#[cfg(target_arch = "wasm32")]
+const MAX_ENTRIES: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: usize = 32 << 20;
+#[cfg(target_arch = "wasm32")]
+const MAX_BYTES: usize = 4 << 20;
 const MAX_REDIRECTS: usize = 5;
 
 #[derive(Default)]
@@ -54,6 +60,22 @@ impl Drop for ReadingGuard<'_> {
         drop(cache);
         self.landed.notify_all();
     }
+}
+
+/// Drops cached fetched payloads and releases excess map/deque capacity on rest without
+/// disturbing in-flight reads (`Cache::reading`).
+pub fn clear() {
+    let Some((lock, _)) = CACHE.get() else { return };
+    let mut cache = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.done.is_empty() && cache.done.capacity() == 0 && cache.order.capacity() == 0 {
+        return;
+    }
+    let dropped_done = std::mem::take(&mut cache.done);
+    let dropped_order = std::mem::take(&mut cache.order);
+    cache.bytes = 0;
+    drop(cache);
+    drop(dropped_done);
+    drop(dropped_order);
 }
 
 pub fn get(url: &str) -> Result<Vec<u8>, String> {
@@ -173,9 +195,14 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
         let config = net_trust::with_external_buffers(net_trust::agent_config())
             .timeout_global(Some(Duration::from_secs(15)))
             .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .build();
+            .proxy(None);
+        // Native inspects every redirect hop (`Location` + `PublicOnlyResolver`) to block SSRF.
+        // On `wasm32`, `RequestRedirect::Manual` returns `opaqueredirect` with no `Location`
+        // header, breaking redirected external images/favicons; the browser's CORS and
+        // mixed-content sandboxing already governs cross-origin redirects.
+        #[cfg(not(target_arch = "wasm32"))]
+        let config = config.max_redirects(0);
+        let config = config.build();
         #[cfg(not(target_arch = "wasm32"))]
         {
             let connector = net_trust::connector_for(&config);

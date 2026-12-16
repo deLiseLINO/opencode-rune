@@ -28,68 +28,44 @@ pub const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 /// Shell mode's editor (`editor.tsx:322`): the prompt's 13/20 at 440 in the mono face, -0.04 tracking.
 pub const SHELL_PROMPT: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
 
-/// Where sent prompt `local` shows up. Under Smooth Timeline (`!reduced_motion()`), a detached
-/// timeline glides smoothly to its end via `tx.scroll_to(..., 0.0, f32::MAX)` (matching
-/// `packages/app/src/session/timeline/virtualizer.tsx` `behavior: "smooth"`): when the tail sits
-/// inside the mounted `0.5`-viewport bottom overscan, the prompt also rises cleanly out of the
-/// composer on `SLIDE`; further up, Rune's two-viewport pre-jump remounts under `Commit::Instant`
-/// and glides down smoothly without re-fading settled history rows (`#2713`). Under Reduce Motion
-/// (or with Smooth Timeline off), `tx.scroll_to_y(..., f32::MAX)` snaps straight to the end.
+/// Follow the timeline to its end (packages/app/src/session/timeline/virtualizer.tsx).
+/// While catching up, let the new row rise with the scroll rather than launching
+/// toward a mounted but off-screen destination behind the composer.
 pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     let at_end = s.ends().at_end(session);
     let smooth = s.smooth_timeline() && !s.reduced_motion();
-    let has_attachments = !opencode_kit::mention::user_path_attachments(local).is_empty()
-        || !opencode_kit::model::user_files(local).is_empty()
-        || !opencode_kit::model::user_secrets(local).is_empty();
-    let reserve = if has_attachments { 80.0 } else { 0.0 };
-    let tail_mounted = at_end
-        || (!s.ends().far(session)
-            && s.ends().recall.marks(session).tail_in_overscan(crate::timeline::BOTTOM_OVERSCAN, reserve));
+    let smooth_scroll = s.smooth_scroll() && !s.reduced_motion();
     if !at_end {
         let target = format!("scroll-{session}");
-        if smooth {
+        if smooth_scroll {
             tx.scroll_to(target, 0.0, f32::MAX);
         } else {
             s.ends_mut().set_at_end(session, true);
             tx.scroll_to_y(target, f32::MAX);
         }
     }
-    launch_at_end(s, session, local, from, smooth, tail_mounted, tx);
-}
-
-fn launch_at_end<S: TimelineHost>(
-    s: &mut S,
-    session: &str,
-    local: &str,
-    from: &str,
-    smooth: bool,
-    launch: bool,
-    tx: &mut Tx,
-) {
-    if smooth {
-        // Clear any earlier `tx.instant()` (e.g. closing an open suggestion/history popover)
-        // and opt poll-driven sends (dictation, held-submit) into `SLIDE` motion.
-        tx.animated();
-        tx.motion(opencode_ui::roll::SLIDE);
-        tx.follow_edge();
-        if launch {
-            tx.unclipped_flights();
-            attachments::launch_prompt(s, session, local, from, tx);
-        } else {
-            s.working_state().fades.cut();
-        }
+    if !smooth {
+        s.working_state().fades.cut();
+        // An instant commit would also cancel the independent scroll glide.
+        if !at_end && smooth_scroll { tx.animated(); } else { tx.instant(); }
+        return;
+    }
+    tx.animated();
+    tx.motion(opencode_ui::roll::SLIDE);
+    tx.follow_edge();
+    if at_end && s.ends().can_launch_prompt(session) {
+        tx.unclipped_flights();
+        attachments::launch_prompt(s, session, local, from, tx);
     } else {
         s.working_state().fades.cut();
-        tx.instant();
     }
 }
 
 /// Like [`land`], but keeps a scrolled-up timeline where it is instead of jumping to the end.
 pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
-    let smooth = s.smooth_timeline() && !s.reduced_motion();
     if s.ends().at_end(session) {
-        launch_at_end(s, session, local, from, smooth, true, tx);
-    } else if smooth {
+        land(s, session, local, from, tx);
+    } else if s.smooth_timeline() && !s.reduced_motion() {
         s.working_state().fades.cut();
         tx.animated();
         tx.motion(opencode_ui::roll::SLIDE);
@@ -133,22 +109,13 @@ pub fn is_stop_shortcut(ev: &KeyEvent) -> bool { crate::keymap::Bind::Stop.match
 pub fn is_stop_shortcut_tx(ev: &KeyEvent, tx: &Tx) -> bool { crate::keymap::Bind::Stop.matches_tx(ev, tx) }
 
 /// Ghost toolbar button around any label: `button-v2` ghost-muted at size normal
-/// (`button.css:41-44, 247-283`), 28 tall with 6 pt corners and 11 in from its start.
+/// (`button.css:41-44, 247-283`), 28 tall with 6 pt corners and 11 in from its start. The chevron
+/// (`editor.tsx:1108`, `-ms-0.5 -me-1` on the 6 pt gap) sits 4 after the label and 7 in from the
+/// end, in `icon-icon-muted` (`icon-icon-base` while `open`). Its keyboard ring sits 2 inside it
+/// (`editor.css:70-73`).
 pub fn ghost_with(p: &Pal, key: &str, label: El, chevron: bool, open: bool) -> El {
-    ghost_caret(p, key, label, if chevron { crate::knobs::Caret::Always } else { crate::knobs::Caret::Never }, open)
-}
-
-/// [`ghost_with`] with a [`Caret`](crate::knobs::Caret) mode. The chevron (`editor.tsx:1108`,
-/// `-ms-0.5 -me-1` on the 6 pt gap) sits 4 after the label and 7 in from the end, in
-/// `icon-icon-muted` (`icon-icon-base` while `open`); in `Hover` its 16 pt box stays in layout so
-/// hovering never shifts neighbours. Its keyboard ring sits 2 inside it (`editor.css:70-73`).
-pub fn ghost_caret(p: &Pal, key: &str, label: El, caret: crate::knobs::Caret, open: bool) -> El {
-    let room = caret.takes_room();
-    let chevron = room.then(|| {
-        let g = icon(&ic::CHEVRON_DOWN, 16.0).key("chevron").color(if open { p.icon } else { p.icon_muted }).opacity_motion(crate::style::INSTANT);
-        if caret == crate::knobs::Caret::Hover && !open && !crate::style::hover_none() { g.group_opacity(0.0, 1.0) } else { g }
-    });
-    let b = row()
+    let room = chevron;
+    row()
         .key(key)
         .role("button")
         .h(28.0)
@@ -162,8 +129,7 @@ pub fn ghost_caret(p: &Pal, key: &str, label: El, caret: crate::knobs::Caret, op
         .hover_motion(crate::style::INSTANT, crate::style::INSTANT)
         .focus_inset(p)
         .child(label)
-        .children(chevron);
-    if caret == crate::knobs::Caret::Hover { b.hover_group() } else { b }
+        .children(room.then(|| icon(&ic::CHEVRON_DOWN, 16.0).key("chevron").color(if open { p.icon } else { p.icon_muted }).opacity_motion(crate::style::INSTANT)))
 }
 
 /// The `/` between a provider and its model (`slash.css`): the neighbouring text's size and
@@ -264,6 +230,8 @@ pub trait ComposerHost: TimelineHost {
     fn composer_stop(&mut self, tx: &mut Tx);
 
     fn composer_attachments(&self) -> &[Attachment] { &[] }
+    /// Shared surface for the first file card when a file-only draft goes to the queue.
+    fn composer_queue_card_key(&self, _file: &str) -> Option<String> { None }
     fn composer_remove_attachment(&mut self, _identity: &str) {}
     fn composer_paste_attachment(&mut self, _attachment: Attachment) -> bool { false }
     /// Whether the currently selected model accepts inline image attachments.
@@ -354,72 +322,56 @@ pub fn stopping<S: ComposerHost>(s: &S) -> bool {
     s.composer_busy() && !ready(s) && !s.composer_dictating()
 }
 
-/// Stop takes Send's place as soon as a send leaves the composer blank, so the second click of a
-/// double click on Send would stop the session it just prompted. A Stop click within 400 ms of a
-/// Send click is ignored; keyboard Stop is not delayed
-/// (`packages/app/src/composer/editor/editor.tsx:1603`, `opencode#67542`).
+/// Match packages/app/src/composer/editor/editor.tsx's 400 ms double-click
+/// protection, scoped to one button and one pair of pointer presses.
 pub const STOP_AFTER_SEND_SECS: f64 = 0.4;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum StopGuardState {
+#[derive(Clone, Copy, Default)]
+enum StopGuard {
     #[default]
     Ready,
-    Cooldown { until: f64 },
-}
-
-enum StopGuardEvent {
-    SendClicked { now: f64 },
-    StopClicked { now: f64 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopGuardEffect {
-    None,
-    AllowStop,
-}
-
-impl StopGuardState {
-    fn step(&mut self, event: StopGuardEvent) -> StopGuardEffect {
-        match event {
-            StopGuardEvent::SendClicked { now } => {
-                *self = StopGuardState::Cooldown { until: now + STOP_AFTER_SEND_SECS };
-                StopGuardEffect::None
-            }
-            StopGuardEvent::StopClicked { now } => match *self {
-                StopGuardState::Cooldown { until } if now < until => StopGuardEffect::None,
-                _ => {
-                    *self = StopGuardState::Ready;
-                    StopGuardEffect::AllowStop
-                }
-            },
-        }
-    }
+    Sent { surface: u64, at: f64, point: rune::PointerEvent },
 }
 
 thread_local! {
-    static SUBMIT_STOP_GUARD: std::cell::Cell<StopGuardState> = const { std::cell::Cell::new(StopGuardState::Ready) };
+    static SUBMIT_STOP_GUARD: std::cell::Cell<StopGuard> = const { std::cell::Cell::new(StopGuard::Ready) };
 }
 
-fn step_stop_guard(ev: StopGuardEvent) -> StopGuardEffect {
-    SUBMIT_STOP_GUARD.with(|cell| {
-        let mut st = cell.get();
-        let eff = st.step(ev);
-        cell.set(st);
-        eff
-    })
+/// Capture the mounted button, then resolve its session at press time. Send
+/// synchronously promotes a draft into the session the second click will see.
+pub fn submit_id<S: ComposerHost>(s: &S, scope: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (std::ptr::from_ref(s.composer_edit()), s.transcript_source_id(), scope).hash(&mut hash);
+    hash.finish()
 }
 
-/// Records a pointer click on Send/Steer/Queue (`editor.tsx:1592,1736,1752`, `opencode#67542`).
-pub fn record_send_click<S: ComposerHost>(s: &S) {
-    let _ = step_stop_guard(StopGuardEvent::SendClicked { now: s.clock() });
+fn submit_target<S: ComposerHost>(s: &S, surface: u64) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (surface, s.active_session_id()).hash(&mut hash);
+    hash.finish()
 }
 
-/// Stops the run on a pointer Stop click unless it arrived within [`STOP_AFTER_SEND_SECS`] of a
-/// Send click (`editor.tsx:1587,1720`, `opencode#67542`).
-pub fn stop_from_click<S: ComposerHost>(s: &mut S, tx: &mut Tx) {
-    if step_stop_guard(StopGuardEvent::StopClicked { now: s.clock() }) == StopGuardEffect::AllowStop {
-        s.composer_stop(tx);
+pub fn record_send_click<S: ComposerHost>(s: &S, surface: u64, tx: &Tx) {
+    SUBMIT_STOP_GUARD.set(match tx.press_point() {
+        Some(point) => StopGuard::Sent { surface: submit_target(s, surface), at: s.clock(), point },
+        None => StopGuard::Ready,
+    });
+}
+
+pub fn stop_from_click<S: ComposerHost>(s: &mut S, surface: u64, tx: &mut Tx) {
+    // Consume once. Rune pairs clicks within four window points. Keyboard and
+    // accessibility activation have no press point and always reach Stop.
+    if let StopGuard::Sent { surface: sent, at, point } = SUBMIT_STOP_GUARD.take()
+        && sent == submit_target(s, surface) && (0.0..STOP_AFTER_SEND_SECS).contains(&(s.clock() - at))
+        && let Some(p) = tx.press_point()
+        && p.pointer_kind() == point.pointer_kind() && p.pointer_id() == point.pointer_id()
+        && (p.window_x - point.window_x).hypot(p.window_y - point.window_y) <= 4.0
+    {
+        return;
     }
+    s.composer_stop(tx);
 }
 
 /// Desktop's composer submit (`editor.tsx:1483-1497`): `icon-button-v2` in the `submit`

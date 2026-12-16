@@ -58,9 +58,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub use boot_packet::{BootPacket, BootSource};
 pub use cache::{ColdRead, Lookup};
 pub use model::{FlushReason, FlushReport, ImportGroup, OutboxAttachment, OutboxRow, WindowFrame};
-pub use outbox::{OutboxBuild, OutboxEntry, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate};
+pub use outbox::{OutboxBuild, OutboxEntry, OutboxLease, OutboxPut, OutboxRead, OutboxStore, OutboxUpdate, acquire_outbox_lease, release_outbox_lease};
 pub use plugins::{HOST_KEY_PREFIX, PluginRecord, PluginStore};
-pub use stores::{CacheStore, DocumentStore, PreviewStore, StateStore, WindowStore};
+pub use stores::{CacheStore, DocumentStore, PreviewStore, StateClaim, StateStore, WindowStore};
 
 /// Why writes to the database fail, while they keep failing: the disk is full, or something else
 /// (the error's words). What failed stays in memory and is written again once a write succeeds
@@ -140,7 +140,8 @@ pub use web::{BootReport, Opening, StorageConfig, desktop_recent_tabs};
 /// `opencode.sqlite` in `data`, the legacy files there (and the updater's in `updates`) imported
 /// for the cut-over `groups`, a fresh profile seeded from Desktop's `official` folders; the old
 /// files' server addresses are classified with `sidecar` (the app's own server's). Web: the
-/// browser's stores; the folders mean nothing there.
+/// browser's stores (`sidecar`'s active URL qualifies `"sidecar"` IndexedDB keys so `?server=A`
+/// and `?server=B` never collide); the folders mean nothing there.
 pub struct AppStorage {
     pub data: Option<std::path::PathBuf>,
     pub updates: Option<std::path::PathBuf>,
@@ -247,6 +248,22 @@ pub(crate) enum Cmd {
     ClearState { name: String },
     #[cfg(not(target_arch = "wasm32"))]
     GetState { name: String, key: String, done: Box<dyn FnOnce(ColdRead) + Send> },
+    #[cfg(not(target_arch = "wasm32"))]
+    ClaimState {
+        name: String,
+        key: String,
+        value: Arc<str>,
+        can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+        gate: Arc<std::sync::atomic::AtomicU8>,
+        done: Box<dyn FnOnce(StateClaim) + Send>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReleaseStateClaim {
+        name: String,
+        key: String,
+        expected: String,
+        done: Box<dyn FnOnce(bool) + Send>,
+    },
     /// `rev`: the draft journal's revision of this text (0 for a document it doesn't record).
     Doc {
         key: String,
@@ -362,6 +379,28 @@ impl Storage {
         self.send(Cmd::CommitSoon);
     }
 
+    /// Whether the document key index is ready (always `true` on native and in-memory storage;
+    /// on `wasm32`, `true` once IndexedDB `index_documents` finishes or IDB fails permanently).
+    pub fn docs_index_ready(&self) -> bool {
+        self.cache().docs_index == cache::DocsIndex::Ready
+    }
+
+    /// Invokes `wake` once [`Self::docs_index_ready`] becomes `true` (immediately if ready).
+    pub fn on_docs_index_ready(&self, wake: Loaded) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.docs_index_ready() {
+                wake();
+                return;
+            }
+            self.inner.backend.on_docs_index_ready(wake);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            wake();
+        }
+    }
+
     /// The first frame is on screen: the work that waited for it (removing imported files, the
     /// first-run seed from Desktop's database, the blob sweep's clock) starts on the storage
     /// thread. `done` runs there once a seed put new rows in memory.
@@ -371,7 +410,14 @@ impl Storage {
 
     /// Flushes and stops the writer. The database closes; later writes stay in memory only.
     pub fn close(&self) -> FlushReport {
-        let report = self.inner.backend.close();
+        self.close_with(FlushReason::Quit)
+    }
+
+    /// Flushes with `reason` and stops the writer. On `FlushReason::UpdateRestart`, pending
+    /// rows commit and `-wal` syncs durably without a full `TRUNCATE` checkpoint so the file
+    /// lock releases immediately for the replacement process.
+    pub fn close_with(&self, reason: FlushReason) -> FlushReport {
+        let report = self.inner.backend.close_with(reason);
         self.cache().loading_state.clear();
         report
     }
@@ -391,11 +437,26 @@ impl Storage {
     pub fn trim_cold(&self) -> usize {
         let evict_docs = self.inner.backend.evictable_docs();
         let evict_state = self.inner.backend.evictable_state();
-        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs, evict_state));
+        let freed = self.inner.cache.try_lock().map_or(0, |mut c| {
+            let mut n = c.trim_cold(evict_docs, evict_state);
+            if evict_state {
+                n = n.saturating_add(c.trim_cold_global_boot_rows());
+            }
+            n
+        });
         if evict_docs {
             self.inner.backend.shrink_memory();
         }
         freed
+    }
+
+    /// Evicts one clean cold boot row (`name`, `key`) from the in-memory read cache back to
+    /// `StateVal::Stored`, preserving its key and backing storage copy for future launches.
+    pub fn evict_cold_state(&self, name: &str, key: &str) -> usize {
+        if !self.inner.backend.evictable_state() {
+            return 0;
+        }
+        self.inner.cache.try_lock().map_or(0, |mut c| c.evict_cold_row(name, key))
     }
 
     pub(crate) fn tracks_dirty_docs(&self) -> bool {
@@ -408,6 +469,27 @@ impl Storage {
 
     pub(crate) fn read_state_cold(&self, name: &str, key: &str) -> ColdRead {
         self.inner.backend.read_state_cold(name, key)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_backing(&self) -> bool {
+        self.inner.backend.has_backing()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn claim_state_sync(
+        &self,
+        name: &str,
+        key: &str,
+        value: Arc<str>,
+        can_claim: Box<dyn FnOnce(Option<&str>) -> bool + Send>,
+    ) -> StateClaim {
+        self.inner.backend.claim_state_sync(name, key, value, can_claim)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_state_claim_sync(&self, name: &str, key: &str, expected: &str) -> bool {
+        self.inner.backend.release_state_claim_sync(name, key, expected)
     }
 
     /// Approximate SQLite memory usage in bytes: exact `sqlite3_memory_used()` when

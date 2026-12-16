@@ -163,6 +163,7 @@ pub(super) fn poll_aux(s: &mut App, now: f64, _tx: &mut Tx) -> bool {
 /// View function for a lightweight plugin auxiliary window.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let _render_tier = opencode_ui::style::enter_render_tier(cx.render_tier());
     match cx.system_contrast() {
         Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
         None => crate::themes::set_active(&s.settings.theme),
@@ -390,6 +391,7 @@ pub(super) fn spawn_os_window(params: SpawnParams) -> (WindowHandle, AppHandle<A
     let app_handle = rune_app.handle();
     let mut spec = WindowSpec::from_app(format!("plugin-aux-{mailbox_key}"), rune_app)
         .ambient_fps(crate::AMBIENT_FPS)
+        .reveal_fps(crate::REVEAL_FPS)
         .unfocused_fps(crate::UNFOCUSED_FPS)
         // Cap auxiliary plugin windows to 2 CAMetalLayer drawables on macOS (main windows keep 3
         // for 120 Hz ProMotion smoothness). Ignored on Windows, Linux, and the web.

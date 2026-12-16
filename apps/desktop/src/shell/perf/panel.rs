@@ -1,23 +1,19 @@
 //! Native [`rune_perf_monitor::ui::PerfPanel`] shell rendering, action dispatch, theme mapping, and layout persistence.
 
 use std::cell::{Cell, RefCell};
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use opencode_storage::Lookup;
 use rune::{Shape, Tx};
 use rune_perf_monitor::ui::{
     CaptureLease, ChartOpts, ControlSync, IdleTimer, LiveRing, PanelLifecycle, PerfAction,
-    PerfAttribution, PerfChartKind, PerfLayout, PerfPanelState, PerfSpanEntry, PerfTheme,
-    PublishedPhase, build_live_shape, format_summary_text,
+    PerfAttribution, PerfChartKind, PerfLayout, PerfPanelState, PerfTheme, PublishedPhase,
+    build_live_shape, format_summary_text,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "live_inspect.rs"]
-mod live_inspect;
 mod render;
 
-pub use render::render_edge;
+pub use render::{outer_extent, render_edge};
 
 use super::snapshot::PerfSnapshot;
 use super::{PERF, PanelMode, SlotEdge, apply_control, export, hide_panel};
@@ -221,6 +217,54 @@ pub fn snapshot_for_window(app: &App) -> Rc<PerfSnapshot> {
     Rc::new(PerfSnapshot::empty())
 }
 
+/// Like [`snapshot_for_window`], materializing full `WindowMetrics::frames` via
+/// [`rune_perf_monitor::ui::project_snapshot_with_origin`] when the monitor is in
+/// `Capture::Live` (whose UI snapshot omits `frames` for zero-clone live publishing) so
+/// `Export Logs` emits complete `frames`, `recentFrames`, `spanMs`, and breach `spikes`.
+pub fn snapshot_for_export(app: &App) -> Rc<PerfSnapshot> {
+    if let Some(slot) = app.kernel.slots.try_untracked(&PERF)
+        && let Some(published) = slot.state.snapshot()
+    {
+        let observed = slot.mode == PanelMode::Seeded
+            || (slot.state.is_visible() && !slot.state.is_frozen());
+        let panel = if slot.mode != PanelMode::Seeded
+            && published.window.capture == rune_perf_monitor::Capture::Live
+            && published.window.frames.is_empty()
+        {
+            let now = rune::time::Instant::now();
+            slot.state
+                .window_snapshot(now)
+                .map(|ws| {
+                    Rc::new(rune_perf_monitor::ui::project_snapshot_with_origin(
+                        ws.monitor(),
+                        now,
+                        ws.origin(),
+                        published.window.revision,
+                        ws.ceil_ms(),
+                        published.process.clone(),
+                    ))
+                })
+                .unwrap_or(published)
+        } else {
+            published
+        };
+        let pose = if slot.mode == PanelMode::Seeded {
+            rune::present::PoseTelemetry::default()
+        } else {
+            slot.pose_telemetry.snapshot(slot.state.is_frozen())
+        };
+        let fast_paths = slot.state.fast_paths();
+        return Rc::new(PerfSnapshot::from_panel(
+            panel,
+            observed,
+            pose,
+            fast_paths,
+            slot.current_allocator(),
+        ));
+    }
+    Rc::new(PerfSnapshot::empty())
+}
+
 /// Snapshot publication revision for `Diagnostics.Perf()` / `Diagnostics.PerfSummary()`.
 pub fn pub_version(app: &App) -> u64 {
     let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
@@ -240,7 +284,7 @@ const PREF_NS: &str = "opencode.global.dat";
 const PREF_KEY: &str = "perf.panel";
 
 /// Maps OpenCode's active [`Pal`] onto [`PerfTheme`], preserving upstream's achromatic 9-stop
-/// stage ramp, WCAG AA amber (`#9a6b1a` light / `#e0b868` dark), and strict vermilion breach
+/// stage ramp, WCAG AA amber (`#b48414` light / `#f2cf76` dark), and strict vermilion breach
 /// restraint while blending chrome with custom themes.
 pub fn perf_theme(p: &Pal) -> PerfTheme {
     let mut t = PerfTheme::for_dark(p.dark);
@@ -258,32 +302,17 @@ pub fn perf_theme(p: &Pal) -> PerfTheme {
     t
 }
 
-/// Per-window live host sub-span snapshot keyed on [`residency::CacheKey`] so rapid encoded
-/// frames and process-only ticks never bust the panel's `rune::region_with` memo cache.
-#[derive(Default)]
-pub(super) struct SpanCache {
-    key: Option<residency::CacheKey>,
-    spans: Vec<PerfSpanEntry<'static>>,
-    digest: u64,
-}
-
-impl SpanCache {
-    pub(super) fn clear(&mut self) {
-        self.key = None;
-        self.spans.clear();
-        self.digest = 0;
-    }
-
-    fn refresh(&mut self, key: residency::CacheKey, state: &rune_perf_monitor::ui::PerfPanelState) {
-        if self.key != Some(key) {
-            self.spans = state.recent_host_spans();
-            self.digest = spans_digest(&self.spans);
-            self.key = Some(key);
-        }
-    }
-}
-
 fn handle_action(app: &mut App, action: PerfAction, tx: &mut Tx) {
+    let perf_spans = super::active_span_handle(app);
+    super::spans::record_opt(
+        perf_spans.as_ref(),
+        super::spans::INPUT_ACTION,
+        Some("perf.handle_action"),
+        || handle_action_inner(app, action, tx),
+    );
+}
+
+fn handle_action_inner(app: &mut App, action: PerfAction, tx: &mut Tx) {
     match action {
         PerfAction::SetLayout(layout) => {
             let seeded = {
@@ -336,16 +365,6 @@ fn handle_action(app: &mut App, action: PerfAction, tx: &mut Tx) {
         }
         PerfAction::ExportTrace => export::start_native_export(app, tx),
     }
-}
-
-fn spans_digest(spans: &[PerfSpanEntry<'_>]) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
-    spans.len().hash(&mut h);
-    for sp in spans {
-        let pct_bits = sp.share_pct.map(|v| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() });
-        (sp.name, sp.stage, sp.duration_us, pct_bits).hash(&mut h);
-    }
-    h.finish()
 }
 
 fn normalize_edge_right(raw: &str) -> Option<bool> {

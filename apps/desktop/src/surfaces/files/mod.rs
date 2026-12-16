@@ -7,10 +7,14 @@ mod pose;
 pub(crate) mod reply;
 
 pub(crate) use self::pose::{
-    code_pose_stamp, html_pose_doc_stamp, pane_pose_bottom_corners, pose_chrome_stamp,
+    code_pose_stamp, html_pose_doc_stamp, narrow_owns_pose, pane_pose_bottom_corners,
+    pose_chrome_stamp,
 };
+#[cfg(not(target_arch = "wasm32"))]
 mod link_tip_stories;
+#[cfg(not(target_arch = "wasm32"))]
 mod markdown_stories;
+#[cfg(not(target_arch = "wasm32"))]
 mod stories;
 mod workspace;
 
@@ -394,7 +398,28 @@ impl FilesHost for App {
     }
 
     fn opens_as_page(&self, path: &str) -> bool {
-        App::opens_as_page_for_session(self, self.active_session_id(), path)
+        !data::is_outside(path) && App::opens_as_page_for_session(self, self.active_session_id(), path)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_open_outside_html(&mut self, sid: &str, path: &str, tx: &mut Tx) -> bool {
+        let Some((url, spec)) = self.outside_html_preview(sid, path) else { return false };
+        self.show_pane_tab(tx, |s| {
+            s.open_resolved_preview_tab(Some(sid), &url, spec, None, true, None);
+        });
+        true
+    }
+
+    fn can_toggle_window_full_screen(&self) -> bool {
+        self.fixture_run.stage.is_none()
+    }
+
+    fn fullscreen_blocked_by_overlay(&self) -> bool {
+        self.settings_open()
+            || !self.kernel.overlays.is_empty()
+            || self.kernel.slots.get(&crate::switcher::SWITCHER).is_open()
+            || self.kernel.slots.get(&crate::project_switcher::PROJECT_SWITCHER).is_open()
+            || self.plugins.dialog_open()
     }
 
     fn can_preview_in_browser(&self, sid: &str) -> bool {
@@ -430,6 +455,15 @@ impl Feature<App> for FilesFeature {
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&FILES);
         builder.register_slot(&pdf::PDF_PREVIEWS);
+        builder.register_overlay(
+            opencode_kernel::OverlayRegistration::<App>::new("overlay.files.video")
+                .with_render(crate::overlays::layer::MEDIA_LIGHTBOX, |s, cx| {
+                    let p = crate::palette::pal(s.dark(cx));
+                    video::fullscreen_overlay(s, &p, cx)
+                })
+                .above("overlay.tool_details")
+                .with_key(|s, ev, tx| video::fullscreen_key(s, ev, tx)),
+        );
         builder.add_setup("files.waker", |s, w| s.kernel.slots.get_mut(&FILES).set_waker(w));
         // Precaution: reads `active_session_id()`, which `jobs.poll` closures may mutate.
         builder

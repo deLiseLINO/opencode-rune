@@ -48,7 +48,7 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn stage_active(&self) -> bool { false }
     /// Runs off-thread background work (such as serializing large undo histories).
     fn run_background(&self, job: Box<dyn FnOnce() + Send>) {
-        if let Err(e) = rune::task::spawn("restore-worker", job) {
+        if let Err(e) = rune::task::spawn_background("restore-worker", job) {
             eprintln!("restore worker dropped: {e}");
         }
     }
@@ -292,7 +292,7 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     /// Settles timeline jump positioning after an offline copy lands (`session_view::jump::settle`).
     fn settle_timeline_jump(&mut self, _tx: &mut Tx) {}
     /// Loads older transcript pages toward session `id`'s saved timeline place (`read_toward_place`).
-    fn read_toward_place(&mut self, _id: &str, _tx: &mut Tx) {}
+    fn read_toward_place(&mut self, _id: &str, _tx: &mut Tx) -> bool { false }
     /// Whether session `id`'s paged transcript currently has an unfilled gap below a place preview.
     fn has_pages_gap(&self, _id: &str) -> bool { false }
     /// Notifies an opening session page state machine that a cached copy arrived.
@@ -315,10 +315,31 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     /// Scheduled polls defer `side` / `side.rest` persistence while `true`; forced flushes
     /// (`poll_restore_now`, hide, close, quit) still persist unconditionally.
     fn side_resizing(&self) -> bool { false }
+    /// Whether this frame is actively scrolling/animating or already ran a UI mutation, so
+    /// scheduled `restore.persist` flushes should defer briefly (bounded by a hard cap) off
+    /// active redraw frames.
+    fn persist_frame_busy(&self) -> bool { false }
     /// Returns `(side_version, resize_only_bumps, all_targets_hot)` and resets the accumulated
     /// resize-target tracker so `side.rest` can skip re-hashing non-hot sessions when every
     /// `SideState` write since the last verified baseline was a resize-only write on a hot session.
     fn take_side_resize_only(&self, _is_hot: &dyn Fn(&str) -> bool) -> Option<(u64, u64, bool)> { None }
+
+    /// Restores hot sessions' persisted browser tabs (`browser.tabs`). Returns `true` if any
+    /// restored tab had to be rekeyed in `SideState` due to a cross-window ID collision.
+    fn restore_browser_tabs(&mut self, _value: &Value) -> bool { false }
+    /// Restores cold sessions' persisted browser tabs (`browser.tabs.rest`) and lazy favicons
+    /// (`browser.tabs.icons`). Returns `true` if any restored tab was rekeyed in `SideState`.
+    fn restore_browser_tabs_rest(&mut self, _tabs: &Value, _icons: &Value) -> bool { false }
+    /// Serializes persisted browser tabs whose strip session matches `pred` (`Value::Null` if empty).
+    fn browser_tabs_json_where(&self, _pred: &dyn Fn(&str) -> bool) -> Value { Value::Null }
+    /// Zero-allocation content stamp over persisted browser tabs matching `pred`.
+    fn browser_tabs_stamp_where(&self, _pred: &dyn Fn(&str) -> bool) -> Option<u64> { None }
+    /// Serializes bounded favicons for persisted browser tabs (`Value::Null` if empty).
+    fn browser_tabs_icons_json(&self) -> Value { Value::Null }
+    /// Zero-allocation content stamp over persisted browser tab favicons.
+    fn browser_tabs_icons_stamp(&self) -> Option<u64> { None }
+    /// Fast version stamp of browser tab state for non-versioned `restore_stamp` fallback.
+    fn browser_tabs_stamp(&self) -> u64 { 0 }
 
     /// Loads persisted terminal workspaces for `server` during `restore_ui`.
     fn load_persisted_terminals(&mut self, _server: &str) {}
@@ -333,6 +354,11 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn storage_json(&self, _namespace: &str, _key: &str) -> Option<Value> { None }
     /// Persists a JSON value under `(namespace, key)`.
     fn storage_set_json(&mut self, _namespace: &str, _key: &str, _value: &Value) {}
+    /// Persists an owned JSON value under `(namespace, key)`, allowing hosts to serialize JSON
+    /// off the UI thread without cloning.
+    fn storage_set_json_owned(&mut self, namespace: &str, key: &str, value: Value) {
+        self.storage_set_json(namespace, key, &value);
+    }
     /// Deletes `(namespace, key)` from persistent storage.
     fn storage_delete(&mut self, _namespace: &str, _key: &str) {}
     /// Updates a shared JSON object `(namespace, key)` in place and persists only if changed.

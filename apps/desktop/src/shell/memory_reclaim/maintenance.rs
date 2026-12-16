@@ -58,12 +58,24 @@
 //!    popovers, flyouts, pill menus, active Settings page, and visible window-edge slots).
 //! 9. **`plugin_host::runtime::precompile::evict_unused_ready`** — drops unused `State::Ready`
 //!    precompiled bytecode bundles (retaining only `Wait::Next` on maintenance; all on `FullRest`).
-//! 10. **Windows `win_optimize`** (`#[cfg(target_os = "windows")]`) — paces off-UI
+//! 10. **Oversized (`> 8 MiB`) PsychoScript VM full-GC escape hatch** (`collect_garbage_maintenance`)
+//!     — permits at most one settled (or `>= MAX_DIRTY_DEFER_SWEEPS`) oversized `Dirty` VM per
+//!     5-minute maintenance pass (while `!input_waiting`) to run `Script::collect_garbage()`
+//!     (`GcShrinkMode::Full`), preventing multi-hour `8k–64k`-slot arena bloat when `App::on_rest`
+//!     is starved.
+//! 11. **Safe `FullRest` cold cleanups & single-window `retain_global_user_messages`** — shrinks
+//!     oversized `opencode_code_view::prepared::rest_band_keys` (`> 256` bands), prunes inactive
+//!     theme/palette tables (`opencode_ui::themes::prune_inactive_on_rest`, while Settings is
+//!     closed across all open windows), trims unmounted virtual Markdown plans (`files::markdown::rest_trim_cache`), and
+//!     runs full `retain_global_user_messages` (in `keep::run_user_retain`) when single-window,
+//!     `!input_waiting`, and zero `session_pages` workers are in flight.
+//! 12. **Windows `win_optimize`** (`#[cfg(target_os = "windows")]`) — paces off-UI
 //!     `HeapSetInformation(NULL, HeapOptimizeResources, ...)` plus gated
 //!     `HeapCompact(GetProcessHeap(), 0)` under a shared 90 s process-wide compaction cooldown
 //!     (coordinated with `App::on_rest`) when user input has been quiet for `>= 2.0 s` and
-//!     either `Maintenance` excess `SegmentHeap` overhead `>= 24 MiB` / live drop `>= 8 MiB` or
-//!     `Active` sharp live drop `>= 16 MiB`.
+//!     either `Maintenance` excess `(anon - live)` `>= 8 MiB` / excess `(private_commit - live)`
+//!     `>= 48 MiB` / live drop `>= 4 MiB` or `Active` sharp live drop `>= 16 MiB` / excess
+//!     `(anon - live)` `> 24 MiB` / excess `(private_commit - live)` `>= 48 MiB`.
 //!
 //! Intentionally kept strictly `full_rest`-only:
 //! - Active-server `MdStore` encoded-byte eviction (`md_bytes`): spinner redraws bump `frame`
@@ -90,6 +102,8 @@ use rune::Tracked;
 
 use crate::{App, Route};
 
+#[cfg(target_arch = "wasm32")]
+pub(super) use media::drop_transcripts_now;
 pub(super) use media::{
     drop_transcripts_off_ui, on_tab_switched, sweep_media_store, trim_media_after_tab_close,
 };
@@ -107,6 +121,32 @@ pub(super) enum SweepMode {
     Maintenance,
     /// Full `App::on_rest` idle pass (`10 s` zero redraws).
     FullRest,
+    /// `wasm32` tab-hide / screen-lock rest pass: `0 B` decoded thumbnail pixels, `1 MiB`
+    /// active-session `ref_bytes` cap, and synchronous heap release before browser suspension.
+    #[cfg(target_arch = "wasm32")]
+    HiddenRest,
+}
+
+impl SweepMode {
+    pub(super) fn is_full_rest(self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            matches!(self, Self::FullRest | Self::HiddenRest)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self == Self::FullRest
+        }
+    }
+
+    pub(super) fn is_rest_or_maintenance(self) -> bool {
+        self != Self::Active
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn is_hidden_rest(self) -> bool {
+        self == Self::HiddenRest
+    }
 }
 
 /// Explicit state machine scheduling the 5-minute quiet maintenance cadence across active sweeps.
@@ -273,10 +313,18 @@ pub(super) fn run_tail_hooks(
     input_waiting: bool,
 ) {
     super::trim::trim_caches_post_sweep(s, mode);
+    crate::panels::trim_panel_root_cache(s, !matches!(mode, SweepMode::Active));
+    if mode.is_rest_or_maintenance() {
+        Tracked::untracked(&s.appearance_state.icons).trim_unused();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::surfaces::browser::rpc::trim_reconcile_scratch(s);
     match mode {
         SweepMode::FullRest => {
             storage_cold_trim::mark_trimmed();
             trim_session_view_tls(s, true);
+            rune_kit::markdown::trim_unused();
+            rune_kit::syntax::trim_unused();
             let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, true);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -284,6 +332,7 @@ pub(super) fn run_tail_hooks(
                     && let Some(store) = h.as_mut()
                 {
                     store.evict_index();
+                    store.checkpoint_idle();
                 }
                 crate::surfaces::browser::rpc::trim_cold_captures(s);
             }
@@ -292,21 +341,25 @@ pub(super) fn run_tail_hooks(
                 scheduler.run_rest(s, &|id| kept_ids.contains(id));
             }
         }
-        SweepMode::Maintenance => {
-            trim_session_view_tls(s, false);
+        #[cfg(target_arch = "wasm32")]
+        SweepMode::HiddenRest => {
+            storage_cold_trim::mark_trimmed();
+            trim_session_view_tls(s, true);
             rune_kit::markdown::trim_unused();
             rune_kit::syntax::trim_unused();
-            run_quiet_cleanups(s);
+            let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, true);
+            let scheduler = s.kernel.scheduler.clone();
+            if scheduler.rest_names().next().is_some() {
+                scheduler.run_rest(s, &|id| kept_ids.contains(id));
+            }
+        }
+        SweepMode::Maintenance => {
+            run_quiet_tail_body(s);
             let _ = crate::plugin_host::PluginHostFeature::prune_caches_maintenance(
                 s,
                 &|id| kept_ids.contains(id),
             );
-            let _ = crate::plugin_host::PluginHostFeature::step_active_gc(s, input_waiting);
-            #[cfg(target_os = "windows")]
-            win_optimize::on_sweep(
-                win_optimize::SweepKind::Maintenance,
-                windows_input_quiet(s, now, input_waiting),
-            );
+            run_maintenance_gc_and_heap(s, now, input_waiting);
         }
         SweepMode::Active => {
             super::trim::trim_session_view_tls_active(s, kept_ids);
@@ -329,6 +382,70 @@ pub(super) fn run_tail_hooks(
     }
 }
 
+fn run_quiet_tail_body(s: &mut App) {
+    trim_session_view_tls(s, false);
+    rune_kit::markdown::trim_unused();
+    rune_kit::syntax::trim_unused();
+    run_quiet_cleanups(s);
+}
+
+/// Runs the `QuietTailCleanups` slice of a 5-minute maintenance pass: post-sweep cache trims,
+/// TLS/markdown/syntax trims, inactive surface cleanups, and off-UI storage cold-cache trimming.
+pub(super) fn run_maintenance_quiet_tail(s: &mut App) {
+    super::trim::trim_caches_post_sweep(s, SweepMode::Maintenance);
+    crate::panels::trim_panel_root_cache(s, true);
+    Tracked::untracked(&s.appearance_state.icons).trim_unused();
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::surfaces::browser::rpc::trim_reconcile_scratch(s);
+    run_quiet_tail_body(s);
+}
+
+/// Runs the `PluginGcAndHeap` slice of a 5-minute maintenance pass: bounded PsychoScript GC and
+/// guarded Windows `SegmentHeap` optimization.
+pub(super) fn run_maintenance_gc_and_heap(s: &mut App, now: f64, input_waiting: bool) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = now;
+    let _ = crate::plugin_host::memory::collect_garbage_maintenance(s, input_waiting);
+    #[cfg(target_os = "windows")]
+    win_optimize::on_sweep(
+        win_optimize::SweepKind::Maintenance,
+        windows_input_quiet(s, now, input_waiting),
+    );
+}
+
+/// Dispatches `opencode_storage::trim_cold()` on a background worker on native targets (coalesced
+/// via a single-flight `AtomicBool` so back-to-back sweeps never stack), and runs it inline on
+/// `wasm32` where storage lives on the single browser thread.
+pub(super) fn dispatch_storage_trim_cold() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if rune::task::spawn_background("storage-trim-cold", || {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset;
+            opencode_storage::trim_cold();
+        })
+        .is_err()
+        {
+            IN_FLIGHT.store(false, Ordering::Release);
+            opencode_storage::trim_cold();
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        opencode_storage::trim_cold();
+    }
+}
+
 /// Runs window-level, strictly non-disruptive cleanups whose owning UI surface is closed/inactive.
 fn run_quiet_cleanups(s: &mut App) {
     let _ = s;
@@ -339,9 +456,11 @@ fn run_quiet_cleanups(s: &mut App) {
             && !crate::plugin_host::ui::editors::plugin_focused(s, crate::browser::PLUGIN)
             && let Ok(mut h) = browser.history.try_borrow_mut()
             && let Some(store) = h.as_mut()
-            && store.index_bytes() > 0
         {
-            store.evict_index();
+            if store.index_bytes() > 0 {
+                store.evict_index();
+            }
+            store.checkpoint_idle();
         }
         crate::surfaces::browser::rpc::trim_cold_captures(s);
     }
@@ -350,11 +469,33 @@ fn run_quiet_cleanups(s: &mut App) {
         let _ = crate::office::on_rest();
     }
     crate::view::tab_preview::trim_idle(s);
-    opencode_storage::trim_cold();
+    opencode_code_view::prepared::rest_band_keys();
+    if !crate::windows::any_window_settings_open(s) {
+        opencode_ui::themes::prune_inactive_on_rest();
+    }
+    if crate::files::markdown::has_trimmable_cache() {
+        crate::files::markdown::rest_trim_cache();
+    }
+    dispatch_storage_trim_cold();
     storage_cold_trim::mark_trimmed();
     crate::plugin_host::services::store::rest_parsed_caches();
     let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, false);
     let _ = crate::plugin_host::PluginHostFeature::trim_images_maintenance(s);
+}
+
+/// Brackets a 5-minute `SweepMode::Maintenance` pass in the shared perf process feed (zero-cost
+/// single atomic load when no Perf Panel holds an active sampling lease).
+pub(super) fn begin_maintenance_reclaim() {
+    crate::shell::perf::process::note_maintenance_begin(
+        rune::time::now(),
+        crate::shell::perf::process::MaintenanceReclaimKind::MaintenanceSweep,
+    );
+}
+
+/// Completes the UI-thread portion of a bracketed `SweepMode::Maintenance` pass (deferring the
+/// post-reclaim OS sample on Windows if an off-UI `SegmentHeap` compaction worker is in flight).
+pub(super) fn end_maintenance_reclaim() {
+    crate::shell::perf::process::note_maintenance_end(rune::time::now());
 }
 
 /// UI-thread (`thread_local`) one-shot state machine triggering `opencode_storage::trim_cold()`
@@ -383,7 +524,7 @@ mod storage_cold_trim {
 
     pub(super) fn on_active_sweep(uptime: f64) {
         let eff = GATE.with(|c| { let mut s = c.get(); let e = step(&mut s, Event::ActiveSweep { uptime }); c.set(s); e });
-        if eff == Effect::Trim { opencode_storage::trim_cold(); }
+        if eff == Effect::Trim { super::dispatch_storage_trim_cold(); }
     }
 
     pub(super) fn mark_trimmed() {
@@ -411,14 +552,26 @@ pub(super) fn can_windows_rest_compact() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+pub(super) fn poll_windows_post_boot(s: &App, now: f64, input_waiting: bool) {
+    let launch_ready = matches!(s.checkout.boot, crate::servers::runtime::Boot::Ready);
+    win_optimize::poll_post_boot(launch_ready, windows_input_quiet(s, now, input_waiting));
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn on_windows_view_closed() {
+    win_optimize::on_view_closed();
+}
+
+#[cfg(target_os = "windows")]
 pub(super) fn on_windows_full_rest() {
     win_optimize::on_full_rest();
 }
 
 /// Trims UI-thread `session-view` timeline and tool TLS caches to the active session(s) shown in
-/// this window (and any live sibling windows across all servers) so cold tabs drop out while active
-/// sessions stay 100% warm. When another live window is open, downgrades `full_rest` to bounded
-/// maintenance trimming so shared tool/estimate caches are never cleared under an active sibling.
+/// this window, any live sibling windows across all servers, and (on native desktop) every open
+/// non-draft session tab across active and parked servers so open tabs stay warm across `FullRest`
+/// and 5-minute `Maintenance` sweeps. When another live window is open, downgrades `full_rest` to
+/// bounded maintenance trimming so shared tool/estimate caches are never cleared under an active sibling.
 fn trim_session_view_tls(s: &App, full_rest: bool) {
     let win_id = &Tracked::untracked(&s.window).id;
     if crate::windows::any_other_window_unreported(win_id) {
@@ -428,6 +581,19 @@ fn trim_session_view_tls(s: &App, full_rest: bool) {
     let mut active: Vec<String> = Vec::new();
     if let Route::Session { id, .. } = Tracked::untracked(&s.route) {
         active.push(id.clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // INVARIANT (Desktop open-tab residency): Retain every open non-draft session tab across
+        // both active and parked servers in `session-view` TLS caches (`Projection`, `stamp_cache`,
+        // `group_hash`, `VIEWABLE`) through `FullRest` and 5-minute `Maintenance` sweeps so
+        // returning to any open tab never triggers a cold rebuild. `wasm32` keeps only active and
+        // sibling-shown sessions so mobile Safari continues reclaiming aggressively.
+        for tab in Tracked::untracked(&s.tabs) {
+            if !tab.is_draft() {
+                active.push(tab.id.clone());
+            }
+        }
     }
     active.extend(crate::windows::other_windows_all_shown(win_id));
     active.sort_unstable();
