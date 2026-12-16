@@ -352,13 +352,15 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
     );
     b.add_command(
         CommandEntry::<App>::from_key("close-tab", opencode_i18n::key!("command.tab.close"), order::CLOSE_TAB, |s, tx| {
-            if let Some(id) = s.current_tab() {
-                s.close_tab_animated(&id, tx);
-            }
+            s.close_tab_key(tx);
         })
         .bind_id(Bind::TabClose.id())
         // The Inbox layout lists sessions in place of tabs, so tab close/reopen shortcuts do nothing there (`titlebar.tsx:597-642`, `opencode#66496`).
-        .when(|s| s.tab_layout() != crate::layout_state::TabLayout::Inbox && s.current_tab().is_some())
+        .when(|s| {
+            s.side_open()
+                || s.bottom_open()
+                || (s.tab_layout() != crate::layout_state::TabLayout::Inbox && s.current_tab().is_some())
+        })
         // `titlebar.tsx:453-458`.
         .hidden(),
     );
@@ -431,6 +433,31 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
         )
         .describe(opencode_i18n::key!("rune.command.diag.saveCapture.description")),
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    b.add_command(
+        CommandEntry::<App>::from_key(
+            "diag.inspect_capture",
+            opencode_i18n::key!("rune.diagCapture.inspectLive"),
+            order::DIAG_INSPECT_CAPTURE,
+            |s, tx| {
+                // Carry the palette's focus-return origin across Open/Dispatching instead of
+                // capturing the soon-to-be-unmounted `switcher-input` (`projects.rs:200-201`,
+                // `timeline/fork.rs:88`).
+                let sw = s.kernel.slots.get(&crate::switcher::SWITCHER);
+                let from_palette = !matches!(sw.phase, crate::switcher::SwitcherPhase::Closed)
+                    || tx.focused() == Some("switcher-input");
+                let return_focus = if from_palette {
+                    sw.restore_composer().then(|| "prompt".to_owned())
+                } else {
+                    tx.focused().map(str::to_owned)
+                };
+                s.inspect_diagnostic_capture(return_focus, tx);
+            },
+        )
+        .describe(opencode_i18n::key!("rune.diagCapture.inspectLiveHelp"))
+        .when(|s| !s.window.is_settings()),
+    );
+    #[cfg(feature = "perf-monitor")]
     b.add_command(
         CommandEntry::<App>::new(
             "perf.toggle",

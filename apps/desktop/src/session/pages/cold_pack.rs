@@ -27,17 +27,24 @@
 //!   above the visible viewport** (`ACTIVE_VIEWPORT_MARGIN = 12` messages above the first visible
 //!   turn row, keeping `>= 48` hot messages or `>= 24` when the packable prefix retains `>= 256 KiB`).
 //!
-//! Disjoint from `shell/tab_hibernate.rs` (which evicts entire untouched background tabs outside
-//! the 2-tab MRU buffer after 90 s). Uses a single per-server keyed wake (`cold_pack_wake_key`)
-//! with zero perpetual idle polling.
+//! **INVARIANT (Desktop open-tab residency):** On native desktop, `shell/tab_hibernate.rs` NEVER
+//! evicts open session tabs (it evicts only completed, non-routed, non-open-tab child subagents
+//! after 30 s; only `wasm32` hibernates background tabs for grow-only linear memory and mobile
+//! Safari Jetsam safety). `cold_pack` is the primary memory reducer for all open tabs across
+//! active and parked servers, compressing completed off-screen turns off-UI into zstd cold chunks
+//! while retaining the hot tail (`BG_KEEP_TAIL = 24`), saved scroll anchors, and unfinished work.
+//! Uses a single per-server keyed wake (`cold_pack_wake_key`) with zero perpetual idle polling.
 
 #![forbid(unsafe_code)]
 
 mod driver;
 mod inspect;
+mod near_top;
 
 pub(crate) use self::driver::ParkedFingerprint;
 pub(super) use self::driver::Driver;
+#[cfg(target_arch = "wasm32")]
+use self::driver::{WasmPackGateEffect, WasmPackGateEvent, step_wasm_pack_gate};
 use self::driver::{
     CompletedPackJob, DriverEffect, DriverEvent, Fingerprint, PackJobEffect, PackJobEvent,
     PackJobStart, TabIdle, step_driver,
@@ -45,22 +52,30 @@ use self::driver::{
 pub(crate) use self::inspect::{
     ColdPackInspector, ColdPackTiming, IneligibleReason, TranscriptPackClass,
 };
+pub(super) use self::near_top::NearTopState;
+use self::near_top::due_row_cold_chunk;
 
 use std::time::Duration;
 
-use opencode_kit::model::Transcript;
+use opencode_kit::model::{SessionInfo, Transcript};
 use opencode_kit::servers::ServerKey;
 use rune::time::Instant;
 use rune::{Tracked, WakeKey};
 
 use self::inspect::{has_running_descendant, is_line_draining};
-use super::machines::HistoryEvent;
+use super::machines::{History, HistoryEvent};
 use crate::{App, Route};
 
 /// Hot message window kept uncompressed on idle background tabs (`0.00 ms` instant tab switch).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const BG_KEEP_TAIL: usize = 24;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const BG_KEEP_TAIL: usize = 12;
 /// Tighter hot tail allowed on idle background tabs when the packable prefix retains `>= 64 KiB`.
+#[cfg(not(target_arch = "wasm32"))]
 const BG_HEAVY_KEEP_TAIL: usize = 16;
+#[cfg(target_arch = "wasm32")]
+const BG_HEAVY_KEEP_TAIL: usize = 8;
 /// Packable older-turn retained-byte threshold enabling [`BG_HEAVY_KEEP_TAIL`] on background tabs.
 const BG_HEAVY_MIN_BYTES: usize = 64 * 1024;
 /// Hysteresis above `BG_KEEP_TAIL` so we do not pack tiny 1–8 message prefixes on short tabs.
@@ -71,11 +86,17 @@ const BG_IDLE: Duration = Duration::from_secs(15);
 const ANCHOR_MARGIN: usize = 12;
 
 /// Generous hot tail kept uncompressed on an idle bottom-pinned active tab.
+#[cfg(not(target_arch = "wasm32"))]
 const ACTIVE_KEEP_TAIL: usize = 48;
+#[cfg(target_arch = "wasm32")]
+const ACTIVE_KEEP_TAIL: usize = 24;
 /// Hysteresis above `ACTIVE_KEEP_TAIL` before count-based active packing begins.
 const ACTIVE_MIN_PACK_EXTRA: usize = 8;
 /// Tighter active hot tail when complete turns above it retain at least [`ACTIVE_HEAVY_MIN_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
 const ACTIVE_HEAVY_KEEP_TAIL: usize = 24;
+#[cfg(target_arch = "wasm32")]
+const ACTIVE_HEAVY_KEEP_TAIL: usize = 12;
 /// Packable older-turn retained-byte threshold enabling [`ACTIVE_HEAVY_KEEP_TAIL`] on active tabs.
 const ACTIVE_HEAVY_MIN_BYTES: usize = 256 * 1024;
 /// Minimum messages kept hot strictly above the active tab's first visible turn row.
@@ -90,6 +111,40 @@ const ACTIVE_VEC_CUSHION: usize = 8;
 const UNPACK_GRACE: Duration = Duration::from_secs(30);
 /// Pacing between consecutive 1-chunk pack ticks when more chunks remain eligible.
 const CHUNK_PACE: Duration = Duration::from_millis(250);
+/// Per-frame budget for draining local RAM cold chunks while returning to a saved scroll place.
+const COLD_UNPACK_RETURN_BUDGET: Duration = Duration::from_millis(4);
+/// Quiet input window after user scroll/click/key before native desktop scans 40 tabs for cold packing.
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_PACK_INPUT_IDLE: Duration = Duration::from_millis(750);
+/// Hard cap on consecutive scroll/input deferrals on native desktop so cold packing never starves.
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_PACK_MAX_DEFER: Duration = Duration::from_secs(2);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum NativePackGate { #[default] Ready, Deferred { since: Instant } }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativePackGateEffect { Allow, Defer { until: Instant } }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_native_pack_gate(state: &mut NativePackGate, now: Instant, interactive: bool) -> NativePackGateEffect {
+    if !interactive { *state = NativePackGate::Ready; return NativePackGateEffect::Allow; }
+    let since = match *state { NativePackGate::Ready => now, NativePackGate::Deferred { since } => since };
+    let hard_cap = since + NATIVE_PACK_MAX_DEFER;
+    if now >= hard_cap { *state = NativePackGate::Ready; return NativePackGateEffect::Allow; }
+    *state = NativePackGate::Deferred { since };
+    NativePackGateEffect::Defer { until: (now + CHUNK_PACE).min(hard_cap) }
+}
+
+/// Per-window untracked bounded deferral gate for native desktop cold-pack candidate scans.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct NativePackGateSlot(std::cell::Cell<NativePackGate>);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static NATIVE_PACK_GATE: opencode_kernel::Slot<NativePackGateSlot> = opencode_kernel::Slot::new();
 
 /// Domain-separation salt mixed with `ServerKey` so active and parked servers keep independent
 /// cold-pack wake timers (one server entering `Settled` / `Rest` never cancels another's cooldown).
@@ -128,13 +183,9 @@ impl App {
         if added == 0 {
             return false;
         }
-        // Clear `near_top` just like `merge_joined` on `page.history`: the virtual list reports
-        // where anchoring left the reader on the next frame; only unpack further if still near top.
-        let mut near = self.pages.near_top.borrow_mut();
-        if *near == *id {
-            near.clear();
-        }
-        drop(near);
+        // Enter `Settling` just like `land_polled_page` on `page.history`: wait one frame for
+        // anchoring to commit, then reconcile proximity from raw state and drawn rects.
+        self.pages.note_page_landed(id, tx);
         if !self.land_place(id, tx) {
             self.timeline_fx.ends.progress(id);
         }
@@ -155,28 +206,95 @@ impl App {
             > 0
     }
 
-    /// Unpacks cold chunks for `id` if a staged/committed revert `boundary` is not in the hot
-    /// tail of `Transcript::messages` (IDs do not sort in transcript order, `opencode#68219`).
+    /// Unpacks the cold suffix needed for a staged/committed revert `boundary` (down to the
+    /// chunk containing `boundary`, or one chunk earlier when `boundary` sits at that chunk's
+    /// start, or all cold chunks when `boundary` is absent from the cold directory so pre-revert
+    /// turns remain visible instead of leaving a blank timeline).
     pub(crate) fn unpack_cold_for_revert(&mut self, id: &str, boundary: &str) -> bool {
-        let needs = Tracked::untracked(&self.transcripts).get(id).is_some_and(|t| {
-            t.has_cold() && !t.messages.iter().any(|m| m.id() == boundary)
-        });
-        needs && self.unpack_all_cold(id)
+        let needs = Tracked::untracked(&self.transcripts)
+            .get(id)
+            .is_some_and(|t| t.has_cold() && t.hot_index_of(boundary).is_none_or(|pos| pos == 0));
+        if !needs {
+            return false;
+        }
+        self.transcript_edits
+            .edit(&mut self.transcripts, id, |t| {
+                let n = t.unpack_to_id_for_revert(boundary);
+                ((n > 0).then_some(0), n)
+            })
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn is_return_history_exhausted(&self, id: &str) -> bool {
+        self.pages.sync.live(id)
+            && matches!(self.pages.histories.get(self.pages.server(), id), Some(History::Exhausted))
+            && !self.pages.bridges.contains_key(id)
+            && !self.pages.is_fetching_newest(id)
+            && !self.pages.gap(id)
+            && !self.pages.pool.as_ref().is_some_and(super::Pages::has_pending_results)
     }
 
     /// A place coming back whose row is older than what's loaded (`session_view::returning`)
-    /// unpacks local cold chunks first, then reads HTTP history a page at a time.
-    pub(crate) fn read_toward_place(&mut self, id: &str, tx: &mut rune::Tx) {
-        if self.unpack_one_cold(id, tx) {
-            return;
+    /// unpacks local cold chunks one at a time within a 4 ms frame budget (checking `land_place`
+    /// once the indexed target chunk is reached), then reads HTTP history a page at a time —
+    /// giving up immediately only when live history is explicitly `Exhausted`.
+    pub(crate) fn read_toward_place(&mut self, id: &str, tx: &mut rune::Tx) -> bool {
+        let is_due = Tracked::untracked(&self.timeline_fx.ends).due(id);
+        let target_idx = is_due
+            .then(|| {
+                Tracked::untracked(&self.timeline_fx.ends).due_row(id).and_then(|row| {
+                    Tracked::untracked(&self.transcripts).get(id).filter(|t| t.has_cold()).and_then(|t| due_row_cold_chunk(t, row))
+                })
+            })
+            .flatten();
+        let started = Instant::now();
+        let mut unpacked_any = false;
+        while Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold) {
+            let (added, left) = self
+                .transcript_edits
+                .edit(&mut self.transcripts, id, |t| {
+                    let n = t.unpack_latest_cold();
+                    ((n > 0).then_some(0), (n, t.cold_chunks().len()))
+                })
+                .unwrap_or((0, 0));
+            if added == 0 { break; }
+            unpacked_any = true;
+            let reached = target_idx.is_none_or(|idx| left <= idx);
+            if reached {
+                self.pages.note_page_landed(id, tx);
+                if self.land_place(id, tx) { return true; }
+                self.timeline_fx.ends.progress(id);
+            }
+            if !Tracked::untracked(&self.timeline_fx.ends).due(id) {
+                if !reached { self.pages.note_page_landed(id, tx); }
+                return true;
+            }
+            if started.elapsed() >= COLD_UNPACK_RETURN_BUDGET {
+                if !reached {
+                    self.pages.note_page_landed(id, tx);
+                    self.timeline_fx.ends.progress(id);
+                }
+                if left > 0 {
+                    tx.wake_after(Duration::ZERO);
+                    return true;
+                }
+                break;
+            }
+        }
+        let has_cold = Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold);
+        if is_due && !has_cold && self.is_return_history_exhausted(id) {
+            self.timeline_fx.ends.forget(id);
+            tx.wake_after(Duration::ZERO);
+            return true;
         }
         if self.pages.pool.is_some() {
-            self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx);
+            return self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx) || unpacked_any;
         }
+        unpacked_any
     }
 
-    /// Unpacks one local cold chunk or reads the page before `id`'s oldest loaded message (Find
-    /// opened on a message not loaded yet).
+    /// Unpack one cold chunk first, then use the same older-page request for Find and scrolling.
     pub(crate) fn read_older(&mut self, id: &str, tx: &mut rune::Tx) -> bool {
         if self.unpack_one_cold(id, tx) {
             return true;
@@ -187,21 +305,58 @@ impl App {
         self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx)
     }
 
+    /// A pinned page with nowhere to scroll still needs history. Leave the spinner and
+    /// context-window reads tied to a real top scroll. The history machine owns retries.
+    pub(super) fn needs_history_fill(&self, id: &str, landed: bool) -> bool {
+        let pages = Tracked::untracked(&self.pages);
+        let ends = Tracked::untracked(&self.timeline_fx.ends);
+        !ends.due(id)
+            && ends.at_end(id)
+            && (landed || ends.recall.fits_viewport(id))
+            && (Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold)
+                || (pages.pool.is_some() && matches!(pages.histories.get(pages.server(), id),
+                    Some(History::Idle { .. } | History::Failed { .. }))))
+            && crate::view::session_timeline_visible(self)
+    }
+
     /// Unpacks one local cold chunk FIRST before sending an older HTTP history request when the
-    /// open session's timeline nears the top (`watch_top`).
-    pub(super) fn load_older(&mut self, tx: &mut rune::Tx) -> bool {
+    /// open session's timeline nears the top (`NearTopState`).
+    pub(super) fn load_older(&mut self, tx: &mut rune::Tx, landed_this_poll: bool) -> bool {
         let Route::Session { id, .. } = &*self.route else { return false };
-        if *self.pages.near_top.borrow() != *id {
-            return false;
+        let ends = Tracked::untracked(&self.timeline_fx.ends);
+        let at_end_or_due = ends.at_end(id) || ends.due(id);
+        let rect_near = ends
+            .recall
+            .scroll_offset(id)
+            .map(|y| y < session_view::timeline::NEAR_TOP_PT);
+        let (is_near, touched) = self.pages.near_top.borrow_mut().reconcile_poll(
+            id,
+            at_end_or_due,
+            landed_this_poll,
+            rect_near,
+        );
+        if touched {
+            rune::Tracked::touch(self.pages.near_top_track.as_ref());
         }
+        let revert_blank = self
+            .session(id)
+            .and_then(SessionInfo::revert)
+            .is_some_and(|b| {
+                Tracked::untracked(&self.transcripts)
+                    .get(id)
+                    .is_some_and(|t| t.visible_len(Some(b)) == 0)
+            });
+        let fill = !is_near && !revert_blank;
+        if fill && !self.needs_history_fill(id, landed_this_poll) { return false; }
         let id = id.clone();
-        if self.unpack_one_cold(&id, tx) {
-            return true;
+        if !fill { return self.read_older(&id, tx); }
+        // Multiple polls can run before a paint. Never use a pre-prepend height twice.
+        let changed = !landed_this_poll && self.read_older(&id, tx);
+        if landed_this_poll || changed {
+            Tracked::untracked(&self.timeline_fx.ends).recall.clear_viewport(&id);
+            tx.wake_after(Duration::ZERO);
         }
-        if self.pages.pool.is_none() {
-            return false;
-        }
-        self.step_history(&id, HistoryEvent::NearTop { now: Instant::now() }, tx)
+        changed
     }
 
     /// Calm-tick incremental driver: packs **at most ONE** `~64 KiB` chunk of complete turns from
@@ -210,15 +365,9 @@ impl App {
     /// thread via [`PackJobState`]; never touches `&mut self.pages` on no-op ticks and never arms
     /// perpetual idle wakes.
     pub(super) fn poll_cold_pack(&mut self, tx: &mut rune::Tx) -> bool {
-        if tx.input_waiting()
-            || Tracked::untracked(&self.opening).is_some()
-            || crate::launch::trace::held().is_some()
-        {
-            // Never strand a finished compression job or pending wake cancel when the worker's
-            // wakeup lands on an input/opening frame: schedule a calm retry via `cold_pack_wake_key`.
+        if Tracked::untracked(&self.opening).is_some() || crate::launch::trace::held().is_some() {
             if Tracked::untracked(&self.pages).cold_pack.borrow().needs_deferred_retry() {
-                let wake_key = cold_pack_wake_key(crate::servers::runtime::active(self));
-                tx.wake_after_key(wake_key, CHUNK_PACE);
+                tx.wake_after_key(cold_pack_wake_key(crate::servers::runtime::active(self)), CHUNK_PACE);
             }
             return false;
         }
@@ -230,6 +379,7 @@ impl App {
         };
         let active_server = crate::servers::runtime::active(self).clone();
         let wake_key = cold_pack_wake_key(&active_server);
+        // Always drain already-completed off-UI pack jobs first so continuous input never strands them.
         let completed_job = {
             let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
             if matches!(step_driver(&mut driver.state, DriverEvent::ClearCancel, now), DriverEffect::CancelWake) {
@@ -242,6 +392,27 @@ impl App {
         };
         if let Some(job) = completed_job {
             return self.finish_cold_pack_job(job, &active_server, wake_key, now, tx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if tx.input_waiting() {
+            return self.finish_cold_pack_phase(wake_key, Some(now + CHUNK_PACE), fp, now, false, tx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let interactive = tx.input_waiting()
+                || tx.pressing()
+                || tx.is_app_dragging()
+                || crate::tick::is_resize_dragging(self)
+                || crate::tick::is_scroll_or_drag_active()
+                || rune::last_input()
+                    .is_some_and(|at| now.saturating_duration_since(at) < NATIVE_PACK_INPUT_IDLE);
+            let slot = self.kernel.slots.untracked(&NATIVE_PACK_GATE);
+            let mut gate = slot.0.get();
+            let effect = step_native_pack_gate(&mut gate, now, interactive);
+            slot.0.set(gate);
+            if let NativePackGateEffect::Defer { until } = effect {
+                return self.finish_cold_pack_phase(wake_key, Some(until), fp, now, false, tx);
+            }
         }
 
         let pfp = fp.parked();
@@ -298,6 +469,38 @@ impl App {
 
         let (chosen, mut next_due) = self.pick_cold_candidate(active_id.as_deref(), now);
         let mut active_packed = false;
+        #[cfg(target_arch = "wasm32")]
+        let chosen = match chosen {
+            Some(cand) => {
+                let interactive = tx.pressing()
+                    || tx.is_app_dragging()
+                    || crate::tick::is_resize_dragging(self)
+                    || crate::tick::is_scroll_or_drag_active();
+                let effect = {
+                    let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+                    step_wasm_pack_gate(
+                        &mut driver.wasm_gate,
+                        WasmPackGateEvent::CandidateReady {
+                            now,
+                            last_input: rune::last_input(),
+                            interactive,
+                        },
+                    )
+                };
+                match effect {
+                    WasmPackGateEffect::Defer { until } => {
+                        next_due = min_instant(next_due, Some(until));
+                        None
+                    }
+                    WasmPackGateEffect::Allow => Some(cand),
+                }
+            }
+            None => {
+                let mut driver = Tracked::untracked(&self.pages).cold_pack.borrow_mut();
+                let _ = step_wasm_pack_gate(&mut driver.wasm_gate, WasmPackGateEvent::Reset);
+                None
+            }
+        };
         if let Some(cand) = chosen {
             let cushion = if cand.is_active || cand.is_live { ACTIVE_VEC_CUSHION } else { 0 };
             let prepared = Tracked::untracked(&self.transcripts)
@@ -322,7 +525,7 @@ impl App {
                         true,
                     );
                     let (out, rx) = std::sync::mpsc::channel();
-                    let spawned = rune::task::spawn("cold-pack", move || {
+                    let spawned = rune::task::spawn_background("cold-pack", move || {
                         let chunk = prepared.compress();
                         if out.send(chunk).is_ok() {
                             waker();

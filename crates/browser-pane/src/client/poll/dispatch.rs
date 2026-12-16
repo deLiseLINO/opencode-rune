@@ -8,7 +8,7 @@ use crate::machine::{EngineCaps, EngineEffect, EngineEvent};
 use crate::protocol::{EngineMsg, HostMsg};
 
 impl BrowserHost {
-    pub(super) fn dispatch_engine_msg(&mut self, msg: EngineMsg, flags: &mut PollFlags) {
+    pub(super) fn dispatch_engine_msg(&mut self, engine_gen: u64, msg: EngineMsg, flags: &mut PollFlags) {
         let mut changed = false;
         let mut mutated = true;
         match msg {
@@ -46,6 +46,9 @@ impl BrowserHost {
                 ) {
                     return;
                 }
+                // A respawn that got here worked: its next crash may spawn one too.
+                #[cfg(feature = "engine")]
+                self.fault_recovery.ready();
                 #[cfg(feature = "engine")]
                 if self.prefers_software_frames() && !software_frames && !self.software_restart_done {
                     self.restart_engine_for_software_frames(flags);
@@ -212,6 +215,7 @@ impl BrowserHost {
                 self.clear_tab_ime(tab_id);
                 let fatal_close = if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
                     let removed = self.tabs.remove(pos);
+                    super::super::release_claimed_tab_id(tab_id);
                     removed.surface.clear();
                     self.surfaces.lock().unwrap_or_else(PoisonError::into_inner).remove(&tab_id);
                     self.extensions.filter_gate.cancel_tab(tab_id);
@@ -312,18 +316,29 @@ impl BrowserHost {
             }
             EngineMsg::ContextMenu { tab_id, menu } => { self.push_context_menu(tab_id, menu); changed = true; }
             EngineMsg::PageDiagnostic { tab_id, level, event, fields } => { self.push_diagnostic(tab_id, level, event, fields); changed = true; }
-            EngineMsg::ProfileCookies { request_id, cookies } => {
+            EngineMsg::ProfileCookies { request_id, cookies, error } => {
                 self.profile_events.push_back(crate::cookies::ProfileEvent::CookiesListed {
                     request_id,
                     cookies,
+                    error,
                 });
                 changed = true;
             }
-            EngineMsg::ProfileCookiesImported { request_id, imported, failed } => {
+            EngineMsg::ProfileCookiesImported {
+                request_id,
+                imported,
+                failed,
+                skipped_existing,
+                aborted_nonempty,
+                error,
+            } => {
                 self.profile_events.push_back(crate::cookies::ProfileEvent::CookiesImported {
                     request_id,
                     imported,
                     failed,
+                    skipped_existing,
+                    aborted_nonempty,
+                    error,
                 });
                 changed = true;
             }
@@ -343,12 +358,26 @@ impl BrowserHost {
                 changed = true;
             }
             EngineMsg::PreviewFetch { req_id, tab_id, kind, path, method, range } => {
-                self.preview_fetches.push(crate::preview::PreviewFetchRequest { req_id, tab_id, kind, path, method, range });
-                changed = true;
+                let live = {
+                    let s = self.lock_shared();
+                    s.is_connected() && s.is_current(engine_gen)
+                };
+                if live {
+                    self.preview_fetches.push(crate::preview::PreviewFetchRequest {
+                        engine_gen,
+                        req_id,
+                        tab_id,
+                        kind,
+                        path,
+                        method,
+                        range,
+                    });
+                    changed = true;
+                }
             }
             EngineMsg::PreviewCredit { req_id, bytes, cancel } => {
                 mutated = false;
-                self.preview_chunk_budget.on_credit(req_id, bytes as usize, cancel);
+                self.preview_chunk_budget.on_credit(engine_gen, req_id, bytes as usize, cancel);
             }
             EngineMsg::PreviewDenied { tab_id } => {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -383,7 +412,13 @@ impl BrowserHost {
                 changed |= self.set_surface_ime_rect(tab_id, x, y, width, height);
             }
             // The socket reader delivers frames directly to the tab's retained Rune surface.
-            EngineMsg::SharedFrame { .. } | EngineMsg::CpuFrame { .. } | EngineMsg::DmabufPool { .. } | EngineMsg::DmabufFrame { .. } => {
+            EngineMsg::SharedFrame { .. }
+            | EngineMsg::CpuFrame { .. }
+            | EngineMsg::CpuShmRequest { .. }
+            | EngineMsg::CpuShmFrame { .. }
+            | EngineMsg::CpuShmRelease { .. }
+            | EngineMsg::DmabufPool { .. }
+            | EngineMsg::DmabufFrame { .. } => {
                 mutated = false;
             }
             other => {

@@ -20,12 +20,18 @@ const READY_CAP: usize = 16;
 /// Approximate heap-byte budget across all cached `State::Ready` entries. Eviction under this
 /// budget skips entries viewed in the current or previous view epoch so 2+ simultaneously mounted
 /// multi-MiB rows never thrash in a refetch loop (`READY_CAP` is still strictly enforced).
+#[cfg(not(target_arch = "wasm32"))]
 const READY_MAX_BYTES: usize = 8 << 20;
+#[cfg(target_arch = "wasm32")]
+const READY_MAX_BYTES: usize = 2 << 20;
 /// Cap on remembered `State::Failed` entries so offline/error runs cannot grow `states` forever.
 const FAILED_CAP: usize = 64;
 /// Target heap-byte ceiling retained across off-tab `State::Ready` entries during active
 /// 30-second and 5-minute maintenance sweeps (active-tab entries keep `READY_MAX_BYTES`).
+#[cfg(not(target_arch = "wasm32"))]
 const COLD_TRIM_BUDGET: usize = 1 << 20;
+#[cfg(target_arch = "wasm32")]
+const COLD_TRIM_BUDGET: usize = 512 << 10;
 /// Drop evicted or forgotten `Box<[TurnDiffFile]>` slices off the UI thread at or above this size.
 const OFF_THREAD_DROP_BYTES: usize = 256 << 10;
 /// Minimum `HashMap` capacity kept before `shrink_to_fit` runs on `states`.
@@ -326,6 +332,31 @@ impl TurnDiffs {
         if count == 0 { 0 } else { sum.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ count }
     }
 
+    /// Order-independent stamp of all `Loading` / `Ready` / `Failed` turn-diff entries for
+    /// `session` (`0` when none), isolating unrelated sessions' memo keys.
+    pub fn session_stamp(&self, session: &str) -> u64 {
+        if self.states.is_empty() {
+            return 0;
+        }
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for (k, st) in &self.states {
+            if &*k.0 == session {
+                let mut h = DefaultHasher::new();
+                match st {
+                    State::Loading => (0u8, &*k.1, 0usize, 0usize, 0usize).hash(&mut h),
+                    State::Ready { diffs, bytes, .. } => {
+                        (1u8, &*k.1, diffs.as_ptr().addr(), diffs.len(), *bytes).hash(&mut h);
+                    }
+                    State::Failed { .. } => (2u8, &*k.1, 0usize, 0usize, 0usize).hash(&mut h),
+                }
+                sum = sum.wrapping_add(h.finish());
+                count += 1;
+            }
+        }
+        if count == 0 { 0 } else { sum.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ count }
+    }
+
     /// Read-only lookup of a patch-bearing [`TurnDiffFile`] matching `path` inside turn
     /// `(session, from)` without touching `wanted` or triggering a network fetch.
     pub fn file_in_turn(
@@ -343,7 +374,7 @@ impl TurnDiffs {
         let want = canonical_diff_path(path, dir)?;
         diffs.iter().find(|tf| {
             let Some(file) = tf.file.as_deref() else { return false };
-            if !tf.patch.as_deref().is_some_and(|p| !p.is_empty()) {
+            if !tf.patch().is_some_and(|p| !p.is_empty()) {
                 return false;
             }
             canonical_diff_path(file, dir).is_some_and(|got| same_diff_path(&got, &want, dir, file, path))

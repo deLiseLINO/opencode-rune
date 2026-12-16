@@ -8,7 +8,11 @@ use super::value::arm_wake;
 use crate::RestoreHost;
 
 pub(super) fn poll_due(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) -> bool {
-    let Some(id) = host.active_session_id().filter(|id| host.place_due(id)).map(str::to_owned) else {
+    let Some(id) = host
+        .active_session_id()
+        .filter(|id| host.place_due(id))
+        .map(str::to_owned)
+    else {
         return false;
     };
     // The place lands in the first commit whose transcript has its row; until then the
@@ -18,9 +22,11 @@ pub(super) fn poll_due(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx) -> boo
         return true;
     }
     if host.wait_place(&id, now) {
-        host.read_toward_place(&id, tx);
-        tx.wake_at(now + 0.25);
-        return false;
+        let changed = host.read_toward_place(&id, tx);
+        if host.place_due(&id) {
+            tx.wake_at(now + 0.05);
+        }
+        return changed;
     }
     true
 }
@@ -37,7 +43,7 @@ pub(super) fn poll_preview_due(host: &mut dyn RestoreHost, now: f64, tx: &mut Tx
                 return;
             }
             // Wait for any active scroll settle to finish before snapshotting the preview.
-            Some(_) if !kept.candidate.is_idle() => return,
+            Some(_) if !kept.candidate.get().is_idle() => return,
             Some((_, at)) if now + 1e-9 >= *at => {
                 *slot = None;
                 None

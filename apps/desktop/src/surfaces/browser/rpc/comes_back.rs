@@ -13,12 +13,13 @@ use rune::Tracked;
 use rune::time::Instant;
 use rustc_hash::FxHashSet;
 
+use super::effects::{PollGuardEffect, PollGuardEvent, step_poll_guard_cell};
 use super::reconcile::{session_browser_grant_on, session_root_on, session_running_on};
 use super::session::SessionAttachment;
 use super::{BROWSER_RPC, BrowserRpcState, apply_batch_effects};
 use crate::App;
 
-pub(super) use candidates::{inbox_has_work, keep_subagents, subagent_busy_or_unsynced, unopened};
+pub(super) use candidates::{inbox_has_work, is_child_session_on, keep_subagents, subagent_busy_or_unsynced, unopened};
 
 type Key = (ServerKey, String);
 
@@ -215,6 +216,9 @@ pub(super) fn came_on_screen(st: &mut BrowserRpcState, routed_now: Option<&Key>)
 /// session's browser is this window's, so one another window took comes back (`model.ts`
 /// `ready`, `open`). Never called for focus, a press, a key or an agent's action.
 pub fn person_came(app: &mut App, session_id: &str) {
+    if !app.live() || !app.browser_rpc_enabled() {
+        return;
+    }
     let now = Instant::now();
     let active = crate::servers::runtime::active(app).clone();
     let st = app.kernel.slots.get_mut(&BROWSER_RPC);
@@ -272,24 +276,7 @@ pub(super) fn dispose_keys(app: &mut App, drop_keys: Vec<Key>, grant: GrantOnDis
         return;
     }
     if grant == GrantOnDispose::ResetToFree {
-        let active_srv = crate::servers::runtime::active(app).clone();
-        let clear_indices: Vec<usize> = disposed
-            .iter()
-            .filter(|(old, blocked)| !*blocked && old.server_key == active_srv)
-            .filter_map(|(old, _)| app.session_index(&old.session_id))
-            .filter(|&idx| rune::Tracked::untracked(&app.sessions)[idx].browser == BrowserGrant::Held)
-            .collect();
-        if !clear_indices.is_empty() {
-            let cell_id = rune::Tracked::id(&app.sessions);
-            let before = rune::Tracked::version(&app.sessions);
-            let sessions = &mut *app.sessions;
-            for idx in clear_indices {
-                sessions[idx].browser = BrowserGrant::Free;
-            }
-            let after = rune::Tracked::version(&app.sessions);
-            crate::session_cost::record_non_cost_lineage_bump(app, cell_id, before, after);
-            crate::windows::peer::touch(app);
-        }
+        reset_disposed_active_grants(app, &disposed);
     }
     for (mut old, _) in disposed {
         old.dispose_cleanup(app);
@@ -313,18 +300,21 @@ pub(super) fn prune_offscreen(app: &mut App, server_key: &ServerKey) {
         visible.insert(id.clone());
         visible.insert(session_root_on(app, server_key, id));
     }
-    let drop_keys: Vec<Key> = app
-        .kernel
-        .slots
-        .untracked(&BROWSER_RPC)
+    let active_srv = crate::servers::runtime::active(app);
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    let drop_keys: Vec<Key> = st
         .sessions
         .iter()
         .filter(|((k, sid), att)| {
             let root = session_root_on(app, server_key, sid);
+            let busy = super::reconcile::session_busy_on(app, server_key, sid)
+                || (k != active_srv && super::reconcile::parked_session_busy(app, k, sid));
             k == server_key
                 && !visible.contains(sid.as_str())
                 && !visible.contains(&root)
-                && !session_running_on(app, server_key, sid)
+                && !busy
+                && !st.start_waiters.iter().any(|w| w.matches(k, sid))
+                && !st.tunnels.owns_session(k, sid, att.attach.connection_id())
                 && !has_attachment_pin(app, att)
                 && !has_active_engine_browser_tab(app, sid)
         })
@@ -353,13 +343,145 @@ pub fn on_location_shutdown(app: &mut App, server_key: &ServerKey, directory: &s
         .sessions
         .iter()
         .filter(|((k, sid), att)| {
+            let busy = if active_on_server {
+                app.family_busy(sid)
+            } else {
+                session_running_on(app, server_key, sid)
+                    || super::reconcile::parked_session_busy(app, server_key, sid)
+            };
             k == server_key
                 && opencode_servers::home::same_directory_key(&att.location.directory) == dir_key
                 && routed != Some(sid.as_str())
-                && !(active_on_server && app.family_busy(sid))
+                && !busy
                 && !has_active_work(att)
+                && !has_attachment_pin(app, att)
+                && !has_active_engine_browser_tab(app, sid)
         })
         .map(|(k, _)| k.clone())
         .collect();
     dispose_keys(app, drop_keys, GrantOnDispose::ResetToFree);
+}
+
+fn reset_disposed_active_grants(app: &mut App, disposed: &[(SessionAttachment, bool)]) {
+    let active_srv = crate::servers::runtime::active(app).clone();
+    let clear_indices: Vec<usize> = disposed
+        .iter()
+        .filter(|(old, blocked)| !*blocked && old.server_key == active_srv)
+        .filter_map(|(old, _)| app.session_index(&old.session_id))
+        .filter(|&idx| rune::Tracked::untracked(&app.sessions)[idx].browser == BrowserGrant::Held)
+        .collect();
+    if !clear_indices.is_empty() {
+        let cell_id = rune::Tracked::id(&app.sessions);
+        let before = rune::Tracked::version(&app.sessions);
+        let sessions = &mut *app.sessions;
+        for idx in clear_indices {
+            sessions[idx].browser = BrowserGrant::Free;
+        }
+        let after = rune::Tracked::version(&app.sessions);
+        crate::session_cost::record_non_cost_lineage_bump(app, cell_id, before, after);
+        crate::windows::peer::touch(app);
+    }
+}
+
+/// Tears down all active browser RPC attachments, held HTTP attach streams, remote tunnels,
+/// prompt-gate waiters, tab unthrottle holds, capability verdicts, and MCP suppression when
+/// `!app.live() || !app.browser_rpc_enabled()` (e.g., Browser plugin disabled in Settings).
+/// Preserves `sse_connected` so toggling the Browser plugin back on resumes cleanly without
+/// requiring a restart.
+pub(super) fn deactivate_if_active(app: &mut App) -> bool {
+    super::express::clear(app);
+    app.clear_browser_rpc_peeked_worker_msgs();
+    let needs_clear = {
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
+        while st.worker_rx.try_recv().is_ok() {}
+        st.held_worker_msg.is_some()
+            || st.poll_guard.get().has_deferred_reconcile()
+            || !st.start_waiters.is_empty()
+            || !st.sessions.is_empty()
+            || !st.routed_sessions.is_empty()
+            || !st.preserved_wire_tabs.is_empty()
+            || !st.preserved_captures.is_empty()
+            || st.on_screen.is_some()
+            || !st.created_starts.is_empty()
+            || !st.router.dirty_sync_sessions.is_empty()
+            || !st.server_verdicts.is_empty()
+            || !st.mcp_suppressed.is_empty()
+            || !st.holds.is_empty()
+            || !st.tunnels.is_empty()
+            || st.wake.get() != super::hold::RpcWake::Idle
+            || st.idle_sweep.get() != super::idle_prune::IdleSweepState::Idle
+            || st.reconcile_stamp.get().is_some()
+            || st.tabs_sync_stamp.get().is_some()
+            || st.agent_tabs.has_deferred()
+    };
+    if !needs_clear {
+        return false;
+    }
+    let pre_ui_ver = rune::Tracked::version(&app.kernel.slots.untracked(&BROWSER_RPC).ui_tracked);
+    super::start_gate::release_start_waiters(app);
+    let now = Instant::now();
+    let mut disposed = Vec::new();
+    let mut holds = {
+        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        st.worker_tx = worker_tx;
+        st.worker_rx = worker_rx;
+        st.held_worker_msg = None;
+        let _ = step_poll_guard_cell(&st.poll_guard, PollGuardEvent::ClearDeferred);
+        st.routed_sessions.clear();
+        st.preserved_wire_tabs.clear();
+        super::session::offload_all_preserved(std::mem::take(&mut st.preserved_captures));
+        st.on_screen = None;
+        st.created_starts.clear();
+        st.router.clear();
+        if !st.server_verdicts.is_empty() {
+            st.server_verdicts.clear();
+            st.probe_gen = st.probe_gen.saturating_add(1);
+        }
+        for (_, mut old) in std::mem::take(&mut st.sessions) {
+            let blocked = matches!(old.attach.state, AttachState::Blocked { .. });
+            let _ = old.attach.step(AttachEvent::Dispose, now);
+            disposed.push((old, blocked));
+        }
+        st.wake.set(super::hold::RpcWake::Idle);
+        st.reconcile_stamp.set(None);
+        st.tabs_sync_stamp.set(None);
+        st.session_summary.set(None);
+        st.live_tabs_cache.set(None);
+        st.holds_quiet_cache.set(None);
+        st.holds_busy_cache.set(None);
+        st.reconcile_scratch.borrow_mut().trim_to_rest();
+        super::idle_prune::reset(st);
+        std::mem::take(&mut st.holds)
+    };
+    holds.clear(app);
+    reset_disposed_active_grants(app, &disposed);
+    for (mut old, _) in disposed {
+        old.dispose_cleanup(app);
+    }
+    app.kernel.slots.get_mut(&BROWSER_RPC).agent_tabs.clear_deferred();
+    super::suppression::sync_mcp_suppression(app);
+    super::tunnel::sync_remote_tunnels(app);
+    let st = app.kernel.slots.untracked(&BROWSER_RPC);
+    st.sync_ui_tracked() || rune::Tracked::version(&st.ui_tracked) != pre_ui_ver
+}
+
+/// Syncs browser RPC immediately after the built-in `browser` plugin's enabled or loaded state
+/// changes (Settings toggle, sibling-window sync, or post-stage-B record load).
+pub fn on_browser_plugin_changed(app: &mut App) {
+    let Some(st) = app.kernel.slots.try_untracked(&BROWSER_RPC) else {
+        return;
+    };
+    if matches!(
+        step_poll_guard_cell(&st.poll_guard, PollGuardEvent::DeferReconcile),
+        PollGuardEffect::Deferred
+    ) {
+        return;
+    }
+    if !app.live() || !app.browser_rpc_enabled() {
+        let _ = deactivate_if_active(app);
+        return;
+    }
+    let _ = super::reconcile::reconcile_sessions(app, Instant::now());
+    app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
 }

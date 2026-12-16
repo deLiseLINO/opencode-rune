@@ -28,7 +28,8 @@ fn open_draft_with_prompt(
     if !directory.is_empty() {
         *app.default_dir = directory;
     }
-    app.open_draft_tab();
+    let draft_id = app.open_draft_tab();
+    crate::shell::navigation::list::reveal_draft(app, &draft_id, tx);
     app.composer.replace_text(prompt);
     tx.settle();
 }
@@ -103,6 +104,7 @@ pub(super) fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, 
             crate::panels::width::set_panel_compact(app, &sid, &key, compact);
             tx.instant();
         }
+        #[cfg(feature = "perf-monitor")]
         Request::PerfControl(control) => {
             if app.plugins.is_builtin_plugin(plugin) {
                 crate::shell::perf::apply_control(app, control, tx);
@@ -148,8 +150,9 @@ pub(super) fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, 
                 return;
             }
             let avail = app.session_row_available(laid_w);
-            let max_chat = app.chat_width_max(laid_w).max(crate::panels::width::SESSION_MIN_W);
-            let chat_w = (avail - width).clamp(crate::panels::width::SESSION_MIN_W, max_chat);
+            let max_chat = app.chat_width_max(laid_w);
+            let min_chat = crate::panels::width::SESSION_MIN_W.min(max_chat);
+            let chat_w = (avail - width).clamp(min_chat, max_chat);
             crate::panels::session_side_mut(app, &sid).session_width = Some(chat_w);
             tx.instant();
         }
@@ -436,6 +439,7 @@ pub(super) fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, 
         Request::CloseTab(tab_id) => services::tabs::apply_close(app, &tab_id, tx),
         Request::MoveTab { tab_id, index } => services::tabs::apply_move(app, &tab_id, index, tx),
         Request::PromptDialog(req) => crate::plugin_host::ui::prompt_dialog::open(app, req, tx),
+        #[cfg(not(target_arch = "wasm32"))]
         Request::Embed(action) => crate::plugin_host::native::embeds::apply_action(app, plugin, action, tx),
         Request::Window(action) => crate::plugin_host::aux_windows::apply_action(app, plugin, action, tx),
         Request::ScrollToMessage { session_id, message_id, highlight } => {

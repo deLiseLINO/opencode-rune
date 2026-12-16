@@ -1,4 +1,6 @@
-//! Composer attachment encoding, image paste, file helpers, and thumbnail/file chip row (`p254`).
+//! Composer attachment encoding, clipboard media, file helpers, and thumbnail/file chip row (`p254`).
+
+pub mod audio;
 
 use std::path::Path;
 
@@ -23,16 +25,19 @@ pub fn native_mime(path: &Path) -> Option<&'static str> {
         Some("gif") => Some("image/gif"),
         Some("webp") => Some("image/webp"),
         Some("pdf") => Some("application/pdf"),
-        _ => None,
+        Some(ext) => audio::mime_for_extension(ext),
+        None => None,
     }
 }
 
 /// Like [`native_mime`], filtered to modalities the selected model reads natively
-/// (`attachments.ts:224-231`).
+/// (`packages/app/src/composer/attachments/attachments.ts` `native`), extended to audio that
+/// the server can forward (`packages/core/src/session/model-request.ts` `unsupportedMedia`).
 pub fn native_mime_for(path: &Path, input: crate::pickers::AttachmentInput) -> Option<&'static str> {
     match native_mime(path)? {
         "application/pdf" if input.pdf => Some("application/pdf"),
         m if m.starts_with("image/") && input.image => Some(m),
+        m if m.starts_with("audio/") && input.audio => Some(m),
         _ => None,
     }
 }
@@ -64,7 +69,7 @@ pub fn head(path: &Path) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Loads a native image/PDF file small enough to travel inline.
+/// Loads a native media file small enough to travel inline.
 pub fn from_path(path: &Path) -> Result<Attachment, String> {
     let name = name_of(path);
     let mime = native_mime(path).ok_or_else(|| format!("{name} doesn't go inline"))?;
@@ -89,7 +94,7 @@ pub fn is_rich_text_paste(content: &ClipboardContent) -> bool {
                 .any(|t| t.eq_ignore_ascii_case("text/rtf") || t.eq_ignore_ascii_case("application/rtf")))
 }
 
-/// Plain/HTML clipboard text kept as a fallback while an async image format read runs.
+/// Plain/HTML clipboard text kept as a fallback while an async media format read runs.
 pub struct FallbackText {
     pub text: String,
     pub html: Option<String>,
@@ -168,7 +173,7 @@ pub fn valid_image_bytes(mime: &str, bytes: &[u8]) -> bool {
     bytes.len() <= MAX_BYTES && has_image_magic(mime, bytes)
 }
 
-/// Result of attempting to attach clipboard files or a pasted image.
+/// Result of attempting to attach clipboard files or pasted media.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteOutcome {
     Attached,
@@ -180,10 +185,15 @@ pub enum PasteOutcome {
 
 /// Picks the lowest unused `pasted-image-N.<ext>` name across `existing`.
 pub fn next_pasted_image_name(existing: &[Attachment], ext: &str) -> String {
+    next_pasted_name("image", ext, |name| existing.iter().any(|a| a.name == name))
+}
+
+/// Clipboard bytes have no filename; reuse an available number when a chip is removed.
+pub fn next_pasted_name(kind: &str, ext: &str, taken: impl Fn(&str) -> bool) -> String {
     let mut n = 1usize;
     loop {
-        let candidate = format!("pasted-image-{n}.{ext}");
-        if !existing.iter().any(|a| a.name == candidate) {
+        let candidate = format!("pasted-{kind}-{n}.{ext}");
+        if !taken(&candidate) {
             return candidate;
         }
         n += 1;
@@ -400,6 +410,10 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
     let active_att = s.composer_active_attachment();
     let alt_held = s.composer_alt_held();
     let att_epoch = s.working_state().fades.launches();
+    let queue_card = |card: El, file: &str| match s.composer_queue_card_key(file) {
+        Some(key) => card.matched(key),
+        None => card,
+    };
     let chip_fade = opencode_ui::popover::motion::slide(s.knobs());
     let focus_ring = rune::Shadow { spread: 2.0, color: p.v2.border_focus, ..rune::Shadow::default() };
     // Chips come and go as the composer's height is already animating; their own exit must not
@@ -432,7 +446,11 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
                 (THUMB.0, thumb_flight(att_epoch, &id).child(inner))
             }
             None if f.is_image() && store.fetched(f) == Some(Fetched::Loading) => (THUMB.0, thumb_flight(att_epoch, &id)),
-            None => (160.0, with_alt_mention::<S>(card(p, &f.name, type_label(&f.name)).help(f.name.clone()).help_above(), alt_held, &att_key)),
+            None => {
+                let face = card(p, &f.name, type_label(&f.name)).help(f.name.clone()).help_above();
+                let face = if f.is_image() { face } else { queue_card(face, &att_key) };
+                (160.0, with_alt_mention::<S>(face, alt_held, &att_key))
+            }
         };
         let gone = id.clone();
         let remove = remove_button(p, &f.name, w, move |s: &mut S| s.composer_remove_attachment(&gone));
@@ -444,7 +462,7 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
         let active = active_att.as_deref() == Some(att_key.as_str());
         let remove = remove_button(p, &f.name, 160.0, move |s: &mut S| s.composer_remove_path_attachment(&gone));
         // Official wraps composer file cards in `<Tooltip value={file.path} placement="top">` (`editor.tsx:848`).
-        let body = with_alt_mention::<S>(path_card(p, f).help(f.path.clone()).help_above(), alt_held, &att_key);
+        let body = with_alt_mention::<S>(queue_card(path_card(p, f), &att_key).help(f.path.clone()).help_above(), alt_held, &att_key);
         r = r.child(attachment_chip(format!("path-{}", f.path), active, active_att.is_some() && !active, chip_fade, focus_ring, body, remove));
     }
     // An upload's card and its cancel (`editor.tsx:880-899`).
@@ -641,6 +659,14 @@ pub fn progress_circle(p: &Pal, percent: u32) -> El {
     };
     let ring = |from: f32, to: f32, color: rune::Color| rune::Shape::new().view_box(SIZE, SIZE).stroke_with(arc(from, to), false, STROKE, rune::LineCap::Butt, color);
     let done = (percent.min(100) as f32) / 100.0;
+    // Settled software renderers paint the exact arc directly without rotated layers (`NeedsGpu::TurnedLayer`).
+    if crate::style::settled_software() {
+        let mut out = el().key("progress-circle").size(SIZE, SIZE).shape(ring(0.0, 1.0, p.q.layer4));
+        if done > 0.0 {
+            out = out.child(el().key("progress-arc").absolute(0.0, 0.0).size(SIZE, SIZE).shape(ring(0.0, done, p.icon)));
+        }
+        return out;
+    }
     let curve = || rune::Curve::tween(0.35, rune::Easing::cubic(0.65, 0.0, 0.35, 1.0));
     // A half turned `turn` of half a circle about the ring's centre, seen through the half at `x`.
     let half = |key: &'static str, x: f32, from: f32, turn: f32| {

@@ -25,6 +25,7 @@ pub enum Undoable {
     /// Draft tab `draft`, closed: it reopens in its place with everything in it.
     DraftTab { draft: String },
     /// Window `id`, closed while others stayed: it opens again with its tabs and drafts.
+    #[cfg(not(target_arch = "wasm32"))]
     Window { id: String },
     /// Sessions archived while one toast showed: they come back, with their tabs. The batch is
     /// `archive_trail`'s, named by the toast's id.
@@ -65,7 +66,7 @@ struct Offer {
 #[derive(Default)]
 pub struct Undos {
     offers: Vec<Offer>,
-    /// The archives ⌘Z and ⇧⌘Z walk through, and the Archive shortcut's hold.
+    /// The archives ⌘Z and ⇧⌘Z walk through.
     trail: archive_trail::Trail,
 }
 
@@ -302,23 +303,6 @@ pub fn undo_chord(ev: &KeyEvent) -> Option<bool> {
     }
 }
 
-/// The Archive shortcut (⇧⌘S) was pressed: it runs unless a press that archived came less than
-/// `archive_trail::HOLD_SECS` before, which would archive the session the last one opened. A
-/// held press says so by showing the archive toast again. One with nothing to archive (Home, a
-/// draft, Settings, a subagent's page, a session archived already) neither waits on the hold nor
-/// starts it. Whether it ran.
-pub fn shortcut(s: &mut App, tx: &mut Tx) -> bool {
-    let archives = matches!(s.open_root_archived(), Some((_, false)));
-    let event = archive_trail::Event::Shortcut { repeat: tx.key_repeat(), now: *s.clock };
-    if archives && let Some(archive_trail::Effect::Held) = s.composer_ext.undos.trail.step(event) {
-        if let Some((toast, count)) = s.composer_ext.undos.trail.newest().filter(|(t, _)| s.composer_ext.undos.offers(*t)) {
-            crate::status_toast::retitle(s, toast, &archived_title(count), SECS);
-        }
-        return true;
-    }
-    crate::commands::run_bind(s, crate::keymap::Bind::ArchiveSession, tx)
-}
-
 /// Brings `batch` back, each session as it showed: a tab behind the page goes back in its
 /// place, a session with no tab is only listed again, and the page shown opens again (the first
 /// archived, as it did). The Inbox layout keeps no tabs: its page opens as its row would. A tab
@@ -360,6 +344,7 @@ fn commit(s: &mut App, what: Undoable, tx: &mut Tx) {
 fn run(s: &mut App, what: Undoable, toast: u64, tx: &mut Tx) {
     match what {
         Undoable::DraftTab { draft } => s.reopen_closed(Some(&draft), false, tx),
+        #[cfg(not(target_arch = "wasm32"))]
         Undoable::Window { id } => crate::windows::reopen(s, &id),
         // Its batch is the trail's (`pressed`).
         Undoable::Archived => {}

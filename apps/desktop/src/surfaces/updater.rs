@@ -8,7 +8,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use opencode_feature_updater::{
     BuildInfo, Polled, StateView, Updater, UpdaterConfig, UpdaterHost, finish_quit, handoff_quit,
-    installs_on_quit, poll, poll_owed, shared_enabled,
+    installs_on_quit, poll, poll_owed, shared_enabled, supports_install_on_quit,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -16,13 +16,19 @@ pub fn shared_enabled() -> bool {
     false
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn supports_install_on_quit(_: &App) -> bool {
+    false
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kernel::{Feature, KernelBuilder};
+#[cfg(not(target_arch = "wasm32"))]
 use opencode_plugin_runtime::bindings::{EncodeData, TypedCompleter};
 #[cfg(not(target_arch = "wasm32"))]
-use opencode_plugin_spec::UpdaterStage;
-use opencode_plugin_spec::{UpdaterPhase, UpdaterState};
+use opencode_plugin_spec::{UpdaterPhase, UpdaterStage, UpdaterState};
 use rune::Tx;
+#[cfg(not(target_arch = "wasm32"))]
 use rune_psychoscript::Data;
 
 use crate::App;
@@ -65,9 +71,6 @@ pub(crate) fn msg(key: &str, fallback: &str) -> String {
     crate::plugin_host::sources::builtin_message("updater", lang, key).unwrap_or(fallback).to_owned()
 }
 
-#[cfg(target_arch = "wasm32")]
-const NO_UPDATER: &str = "No updater runs in this build";
-
 #[cfg(not(target_arch = "wasm32"))]
 fn state_from_view(view: StateView) -> UpdaterState {
     UpdaterState {
@@ -80,64 +83,39 @@ fn state_from_view(view: StateView) -> UpdaterState {
         bytes_downloaded: view.bytes_downloaded.and_then(|b| i64::try_from(b).ok()),
         total_bytes: view.total_bytes.and_then(|b| i64::try_from(b).ok()),
         staging_version: view.staging_version,
+        supports_install_on_quit: view.supports_install_on_quit,
     }
 }
 
 /// Where the updater stands, as a typed contract `UpdaterState` (`None` when unavailable).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn state_record(s: &App) -> Option<UpdaterState> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        opencode_feature_updater::state_view(s).map(state_from_view)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = s;
-        None
-    }
+    opencode_feature_updater::state_view(s).map(state_from_view)
 }
 
 /// Where the updater stands, as the `UpdaterState` plugin record (`Data::Nil` when unavailable).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn state_data(s: &App) -> Data {
     state_record(s).encode_data()
 }
 
 /// `Updater:CheckAsync()`: checks now and completes `done` with the `UpdaterState` record.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn check_async(s: &App, done: TypedCompleter<UpdaterState>) {
-    #[cfg(not(target_arch = "wasm32"))]
     opencode_feature_updater::check_with(s, move |view| match view {
         Some(v) => done.resolve(state_from_view(v)),
         // Preserve legacy `null` settlement if `features/updater` drops a waiting check ticket.
         None => done.into_raw().complete(Data::Nil),
     });
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = s;
-        done.resolve(UpdaterState {
-            phase: UpdaterPhase::Error,
-            version: None,
-            progress: None,
-            notes: None,
-            error: Some(NO_UPDATER.into()),
-            stage: None,
-            bytes_downloaded: None,
-            total_bytes: None,
-            staging_version: None,
-        });
-    }
 }
 
 /// `Updater:InstallAsync()`: restarts into the ready version or opens a required download;
 /// resolves `done` with `None` (`null`) on hand-off or an error string.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn install_async(s: &App, done: TypedCompleter<Option<String>>) {
-    #[cfg(not(target_arch = "wasm32"))]
     opencode_feature_updater::install_with(s, move |err| {
         done.resolve(err);
     });
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = s;
-        done.resolve(Some(NO_UPDATER.into()));
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -394,8 +372,8 @@ pub(crate) fn progress_pill(app: &App) -> Option<String> {
     }
 }
 
-/// Settings › Updates' line while a check or download runs, and how far its bar is.
-pub(crate) fn progress_summary(app: &App) -> Option<(String, Option<f32>)> {
+/// Settings › Updates' description line while a download or staging step runs.
+pub(crate) fn progress_summary(app: &App) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         progress::summary(app)
@@ -496,13 +474,13 @@ pub(crate) fn needs_whats_new() -> bool {
     struct SeenPref {
         version: Option<String>,
     }
-    let version = build_version();
+    let version = build_version().trim();
     if version.is_empty() {
         return false;
     }
     let seen = crate::plugin_host::stores::text("updater", "plugin.updater", "seen")
         .and_then(|raw| serde_json::from_str::<SeenPref>(&raw).ok()?.version);
-    seen.as_deref() != Some(version)
+    seen.as_deref().map(str::trim) != Some(version)
 }
 
 /// Running version shown in Settings › About (bundle version once reported, else build version).
@@ -523,15 +501,22 @@ pub(crate) fn display_version(s: &App) -> String {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub mod apply {
     pub fn run_if_asked() {
-        // The helper is the new version's own executable (a hard link to it): what it reads of
-        // itself while it waits for the old version to exit is in memory when it starts the new one.
-        if std::env::args().nth(1).as_deref() == Some("--apply-update") {
-            crate::launch::image_pages::warm();
+        #[cfg(windows)]
+        {
+            // The helper is the new version's own executable (a hard link to it): what it reads of
+            // itself while it waits for the old version to exit is in memory when it starts the new one.
+            if std::env::args().nth(1).as_deref() == Some("--apply-update") {
+                crate::launch::image_pages::warm();
+            }
+            opencode_feature_updater::apply::run_if_asked(crate::launch::product);
         }
-        opencode_feature_updater::apply::run_if_asked(crate::launch::product);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            opencode_feature_updater::apply::run_if_asked(crate::dirs::data);
+        }
     }
 }
 
@@ -647,6 +632,10 @@ impl UpdaterHost for App {
 
     fn updater_mut(&mut self) -> &mut Updater {
         self.kernel.slots.get_mut(&UPDATER)
+    }
+
+    fn app_focused(&self) -> bool {
+        crate::windows::app_focused(self)
     }
 }
 

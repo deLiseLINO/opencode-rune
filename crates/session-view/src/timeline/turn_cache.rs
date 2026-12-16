@@ -18,8 +18,14 @@ use crate::detail::{Category, Detail, Placement};
 use crate::turns::{self, Block, Entry, Step};
 
 const CHUNK: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
 const KEPT: usize = 64;
+#[cfg(target_arch = "wasm32")]
+const KEPT: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
 const REST_KEPT: usize = 4;
+#[cfg(target_arch = "wasm32")]
+const REST_KEPT: usize = 1;
 
 type Flags = (Detail, bool, bool, bool, bool, u32);
 
@@ -131,6 +137,8 @@ pub(super) fn rows<S: TimelineHost>(
     // The ordinary fold remains the authority for those turns and for unversioned hosts.
     let tiles = s.timeline_tiles();
     let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
+    let stopped = end == visible.len() && s.is_session_stopped(&t.session);
+    let phase = turns::Phase::of(steps, live, stopped);
     let can_chunk = total_len >= CHUNK
         && end - start == total_len
         && detail.placement(Category::Commentary) == Placement::Separate;
@@ -142,7 +150,7 @@ pub(super) fn rows<S: TimelineHost>(
         } else {
             steps
         };
-        return turn_rows(&t.session, &mut out.pending, all, start, end, live, detail, script_diffs, flatten, tiles);
+        return phase_rows(&t.session, &mut out.pending, all, start, end, phase, detail, script_diffs, flatten, tiles);
     };
     let source_id = s.transcript_source_id();
     let msg_id = t.messages[start].id();
@@ -214,7 +222,7 @@ pub(super) fn rows<S: TimelineHost>(
         cursor,
         end,
         blocks,
-        live,
+        phase,
         detail,
         script_diffs,
         flatten,
@@ -311,8 +319,10 @@ fn relocate_rows(rows: &mut [RowSpec], start: usize, from: usize, blocks: usize,
                     }
                 };
                 match &mut detail.kind {
-                    super::TurnRowKind::Group { group, .. }
-                    | super::TurnRowKind::Events { group }
+                    super::TurnRowKind::Group { group, .. } => {
+                        if by != 0 { Rc::make_mut(group).shift(by); }
+                    }
+                    super::TurnRowKind::Events { group }
                     | super::TurnRowKind::Thought { group, .. } => shift_group(group),
                     super::TurnRowKind::Subagent { loc } | super::TurnRowKind::Question { loc } | super::TurnRowKind::Secret { loc } => {
                         loc.entry += by;
@@ -359,7 +369,7 @@ fn project_chunk(
     tiles: bool,
 ) -> Chunk {
     let mut rows = Vec::new();
-    turn_rows(&t.session, &mut rows, steps, from, end, true, detail, script_diffs, flatten, tiles);
+    phase_rows(&t.session, &mut rows, steps, from, end, turns::Phase::Live, detail, script_diffs, flatten, tiles);
     let count = relocate_rows(&mut rows, start, from, blocks, true);
     rhythm::space(t, tiles, &mut rows);
     let mut last_step = None;
@@ -403,14 +413,14 @@ fn project_tail(
     from: usize,
     end: usize,
     blocks: usize,
-    live: bool,
+    phase: turns::Phase,
     detail: &Detail,
     script_diffs: bool,
     flatten: bool,
     tiles: bool,
 ) {
     let base = out.len();
-    turn_rows(session, out, steps, from, end, live, detail, script_diffs, flatten, tiles);
+    phase_rows(session, out, steps, from, end, phase, detail, script_diffs, flatten, tiles);
     relocate_rows(&mut out[base..], start, from, blocks, false);
 }
 
@@ -480,18 +490,27 @@ fn block_is_settled_prefix(
 /// the transcript and the last one is still running.
 #[allow(clippy::too_many_arguments)]
 pub fn turn_rows(
+    session: &str, out: &mut Vec<RowSpec>, steps: &[Entry], start: usize, end: usize, live: bool,
+    detail: &Detail, script_diffs: bool, flatten_cm: bool, tiles: bool,
+) {
+    phase_rows(session, out, steps, start, end, turns::Phase::of(steps, live, false), detail, script_diffs, flatten_cm, tiles);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase_rows(
     session: &str,
     out: &mut Vec<RowSpec>,
     steps: &[Entry],
     start: usize,
     end: usize,
-    live: bool,
+    phase: turns::Phase,
     detail: &Detail,
     script_diffs: bool,
     flatten_cm: bool,
     tiles: bool,
 ) {
-    let blocks = turns::fold_with_flags((session, start), steps, live, detail, script_diffs, flatten_cm);
+    let live = phase == turns::Phase::Live;
+    let blocks = turns::fold_turn((session, start), steps, phase, detail, script_diffs, flatten_cm);
     let script_links = turns::script_placement_locs(&blocks);
     let direct = end - start == steps.len();
     let block_count = blocks.len();
@@ -528,7 +547,7 @@ pub fn turn_rows(
         let kind = if direct {
             match &mut b {
                 Block::Group { key, steps, at } => {
-                    TurnRowKind::Group { after_changes, group: take_locs(at), fold: group_fold(key, steps) }
+                    TurnRowKind::Group { after_changes, group: Rc::new(super::GroupLocs::new(std::mem::take(at))), fold: group_fold(key, steps) }
                 }
                 Block::Events { at, .. } => TurnRowKind::Events { group: take_locs(at) },
                 Block::Subagent { at, .. } => TurnRowKind::Subagent { loc: *at },

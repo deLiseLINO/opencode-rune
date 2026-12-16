@@ -40,6 +40,10 @@ impl Release {
         }
         super::beside(root, &format!("ready-{}", self.sha256))
     }
+
+    fn staged_dir_name(&self, root: &Path) -> Option<String> {
+        self.staged_path(root).file_name().map(|n| n.to_string_lossy().into_owned())
+    }
 }
 
 #[derive(Serialize)]
@@ -66,15 +70,26 @@ pub(super) fn staged() -> Option<Release> {
     read(STAGE)
 }
 
+pub(super) fn clear_stage(root: &Path) {
+    let prev_dir = read(STAGE).and_then(|r| r.staged_dir_name(root));
+    opencode_platform::storage::delete(NAMESPACE, STAGE);
+    if let Some(dir) = prev_dir.as_deref() {
+        win_install::clear_stage_receipt(root, Some(dir));
+    }
+}
+
 fn read(key: &str) -> Option<Release> {
     serde_json::from_value(opencode_platform::storage::read_json(NAMESPACE, key)?).ok()
 }
 
-pub(super) fn stage(path: &Path, version: &str, sha256: &str) -> Result<(), String> {
+pub(super) fn stage(root: &Path, path: &Path, version: &str, sha256: &str) -> Result<(), String> {
     let bundle = bundle::identify(path).map_err(|e| format!("could not identify staged bundle: {e}"))?;
     let dir = path.file_name().map(|n| n.to_string_lossy().into_owned());
     if let Ok(value) = serde_json::to_value(ReleaseRef { version, sha256, bundle: &bundle, dir: dir.as_deref() }) {
         opencode_platform::storage::write_json(NAMESPACE, STAGE, &value);
+    }
+    if let Some(dir) = dir.as_deref() {
+        win_install::write_stage_receipt(root, dir, version);
     }
     Ok(())
 }
@@ -85,22 +100,31 @@ pub(super) fn staged_dir_if_matches(root: &Path, version: &str, sha256: &str) ->
         return None;
     }
     let path = r.staged_path(root);
-    bundle::matches_id(&path, &r.bundle).then_some(path)
+    bundle::matches_id_for_version(&path, &r.bundle, &r.version).then_some(path)
 }
 
 pub(super) fn at(root: &Path) -> Option<Release> {
-    if let Some(mut r) = read(STAGE).filter(|r| bundle::matches_id(root, &r.bundle)) {
-        // Refresh `file_id` at `root` so even on filesystems (FAT32/exFAT) whose synthetic IDs
-        // move across a directory rename, later launches match `file_id` without re-hashing.
-        r.bundle.file_id = bundle::current_file_id(root);
+    if let Some(mut r) = read(STAGE).filter(|r| bundle::matches_id_for_version(root, &r.bundle, &r.version)) {
+        // Upgrade legacy pre-DLL receipts to full DLL identity on promotion; otherwise refresh
+        // `file_id` at `root` so even on filesystems (FAT32/exFAT) whose synthetic IDs move across
+        // a directory rename, later launches match `file_id` without re-hashing.
+        if r.bundle.dll_len.is_none() && r.bundle.dll_sha256.is_none() {
+            let Ok(full) = bundle::identify(root) else { return None };
+            r.bundle = full;
+        } else {
+            r.bundle.file_id = bundle::current_file_id(root);
+        }
         if let Ok(value) = serde_json::to_value(&r) {
             opencode_platform::storage::write_json(NAMESPACE, INSTALL, &value);
         }
         super::super::engine::record_installed(&r.version, &r.sha256);
         opencode_platform::storage::delete(NAMESPACE, STAGE);
+        if let Some(dir) = r.staged_dir_name(root) {
+            win_install::clear_stage_receipt(root, Some(&dir));
+        }
         return Some(r);
     }
-    read(INSTALL).filter(|r| bundle::matches_id(root, &r.bundle))
+    read(INSTALL).filter(|r| bundle::matches_id_for_version(root, &r.bundle, &r.version))
 }
 
 fn write_apply_failure(path: &Path, version: &str, error: &str) -> std::io::Result<()> {

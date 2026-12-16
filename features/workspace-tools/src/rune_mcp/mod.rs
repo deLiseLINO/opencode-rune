@@ -16,7 +16,7 @@ pub mod tools;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -206,8 +206,10 @@ struct HubInner {
     /// Per `(window_id, EndpointKey)` set of session IDs actively suppressing legacy `browser_*`
     /// calls because `experimental.browser` v4 is attached (or in short transient reconnect).
     browser_rpc_attached: FxHashMap<(u64, EndpointKey), BTreeSet<String>>,
-    /// The plugin tools generation the open connections listed (`tools::generation`).
-    tools_generation: u64,
+    /// `(provider_configured, tools::generation())` the open connections and `catalog` listed.
+    tools_key: (bool, u64),
+    /// Cached tool catalog (and lazy remote-filtered slice) for `tools_key`.
+    catalog: tools::LazyCatalog,
     reconnect_min: Duration,
     reconnect_max: Duration,
     unsupported_retry: Duration,
@@ -230,7 +232,8 @@ impl RuneMcpHub {
                 connections: FxHashMap::default(),
                 router: RouterState::Stopped,
                 browser_rpc_attached: FxHashMap::default(),
-                tools_generation: tools::generation(),
+                tools_key: tools::catalog_key(),
+                catalog: tools::LazyCatalog::default(),
                 reconnect_min,
                 reconnect_max,
                 unsupported_retry,
@@ -324,7 +327,7 @@ impl RuneMcpHub {
             }
             let needs_reconcile = !dropped.is_empty()
                 || parked_changed
-                || inner.tools_generation != tools::generation()
+                || inner.tools_key != tools::catalog_key()
                 || inner.windows.get(&(window_id, key.clone())).is_none_or(|prev| {
                     prev.runtime.is_sidecar() != entry.runtime.is_sidecar()
                         || prev.server.as_ref().map(Server::is_local) != entry.server.as_ref().map(Server::is_local)
@@ -385,9 +388,11 @@ impl RuneMcpHub {
         }
 
         let mut removed = Vec::new();
-        let generation = tools::generation();
-        let retool = std::mem::replace(&mut inner.tools_generation, generation) != generation;
-        let mut catalog = tools::LazyCatalog::default();
+        let tools_key = tools::catalog_key();
+        let retool = std::mem::replace(&mut inner.tools_key, tools_key) != tools_key;
+        if retool {
+            inner.catalog = tools::LazyCatalog::default();
+        }
         // Drop local-only `browser_*`, `knobs_*`, and `settings_*` tools from `tools/list` on
         // remote servers (same-machine security boundary). Keep `browser_*` listed on local servers
         // so unattached sessions (unopened tabs, subagents, failed attaches) can fall back to them,
@@ -405,7 +410,7 @@ impl RuneMcpHub {
             }
             let want_suppressed = suppress_for(&k.0);
             if retool || *was_suppressed != want_suppressed {
-                if conn.set_tools(catalog.get(want_suppressed)) {
+                if conn.set_tools(inner.catalog.get(want_suppressed)) {
                     *was_suppressed = want_suppressed;
                 } else {
                     stale.push(k.clone());
@@ -429,7 +434,8 @@ impl RuneMcpHub {
             let call_tx = inner.router.ensure_running(hub);
 
             let suppress = suppress_for(&key.0);
-            let mut opts = ClientMcpOptions::new(MCP_NAME, dir, catalog.get(suppress)).with_instructions(MCP_INSTRUCTIONS);
+            let mut opts =
+                ClientMcpOptions::new(MCP_NAME, dir, inner.catalog.get(suppress)).with_instructions(MCP_INSTRUCTIONS);
             let fast_local = srv.is_local() && inner.reconnect_min == RECONNECT_MIN && inner.reconnect_max == RECONNECT_MAX;
             opts.reconnect_min = if fast_local { Duration::from_millis(150) } else { inner.reconnect_min };
             opts.reconnect_max = if fast_local { Duration::from_secs(2) } else { inner.reconnect_max };
@@ -452,6 +458,9 @@ pub struct WindowMcp {
     waker: Waker,
     tx: Sender<RoutedCall>,
     rx: Receiver<RoutedCall>,
+    /// Lock-free mail flag set by the wrapped router waker after every `tx.send(...)` so quiet
+    /// ticks skip `mpsc::Receiver::try_recv()` when zero routed MCP calls are queued.
+    has_mail: Arc<AtomicBool>,
     /// Internal sync state in interior-mutable cells so poll skips no-op `Tracked` slot bumps.
     registration: Cell<Registration>,
     parents: RefCell<parents::ParentsCache>,
@@ -472,12 +481,17 @@ impl WindowMcp {
 impl Default for WindowMcp {
     fn default() -> Self {
         let (tx, rx) = channel();
+        let has_mail = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&has_mail);
         Self {
             window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             hub: global_hub(),
-            waker: Arc::new(|| {}),
+            waker: Arc::new(move || {
+                flag.store(true, Ordering::SeqCst);
+            }),
             tx,
             rx,
+            has_mail,
             registration: Cell::new(Registration::Absent),
             parents: RefCell::new(parents::ParentsCache::default()),
             force_enabled: false,
@@ -490,7 +504,11 @@ impl Drop for WindowMcp {
 }
 
 pub fn setup_rune_mcp(host: &mut dyn RuneMcpHost, waker: Waker) {
-    host.rune_mcp_mut().waker = waker;
+    let flag = Arc::clone(&host.rune_mcp().has_mail);
+    host.rune_mcp_mut().waker = Arc::new(move || {
+        flag.store(true, Ordering::SeqCst);
+        waker();
+    });
     close_rune_mcp(host);
     sync_window(host);
 }
@@ -506,9 +524,31 @@ pub fn poll(host: &mut dyn RuneMcpHost, tx: &mut Tx) -> bool {
     poll_calls_only(host, tx)
 }
 
+/// Lock-free O(1) check for whether any routed MCP call may be waiting on `WindowMcp::rx`.
+#[inline]
+pub fn has_pending_mail(host: &dyn RuneMcpHost) -> bool {
+    host.rune_mcp().has_mail.load(Ordering::Acquire)
+}
+
 /// Non-blocking pop of one queued incoming routed MCP call, if any.
 pub fn try_recv_call(host: &dyn RuneMcpHost) -> Option<RoutedCall> {
-    host.rune_mcp().rx.try_recv().ok()
+    let mcp = host.rune_mcp();
+    if !mcp.has_mail.load(Ordering::Acquire) {
+        return None;
+    }
+    match mcp.rx.try_recv() {
+        Ok(call) => Some(call),
+        Err(_) => {
+            mcp.has_mail.swap(false, Ordering::SeqCst);
+            match mcp.rx.try_recv() {
+                Ok(call) => {
+                    mcp.has_mail.store(true, Ordering::SeqCst);
+                    Some(call)
+                }
+                Err(_) => None,
+            }
+        }
+    }
 }
 
 /// Executes an already-popped routed MCP call (`first`), drains any remaining queued calls, and
@@ -518,8 +558,18 @@ pub fn finish_poll_calls(host: &mut dyn RuneMcpHost, first: Option<RoutedCall>, 
     if let Some(routed) = first {
         tools::execute(host, &routed.target_session, routed.call, tx);
         changed = true;
-        while let Ok(routed) = host.rune_mcp().rx.try_recv() {
-            tools::execute(host, &routed.target_session, routed.call, tx);
+        loop {
+            while let Ok(routed) = host.rune_mcp().rx.try_recv() {
+                tools::execute(host, &routed.target_session, routed.call, tx);
+            }
+            host.rune_mcp().has_mail.swap(false, Ordering::SeqCst);
+            match host.rune_mcp().rx.try_recv() {
+                Ok(routed) => {
+                    host.rune_mcp().has_mail.store(true, Ordering::SeqCst);
+                    tools::execute(host, &routed.target_session, routed.call, tx);
+                }
+                Err(_) => break,
+            }
         }
     }
     changed | host.expire_plugin_calls(tx)

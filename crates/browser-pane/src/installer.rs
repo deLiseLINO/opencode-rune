@@ -19,11 +19,11 @@ pub use crate::ended::Ended;
 #[cfg(feature = "engine")]
 pub(crate) use net_trust::sidecar::{debug_env_os as dev_override, is_reparse_or_symlink};
 
-/// The engine programs this build speaks to: an engine's version is CEF's (`156.0.26`) and this
-/// revision (`156.0.26.1`). Bump it when the app needs an engine built from newer engine code (a
+/// The engine programs this build speaks to: an engine's version is CEF's (`158.0.7`) and this
+/// revision (`158.0.7.49`). Bump it when the app needs an engine built from newer engine code (a
 /// protocol change); a release of a newer CEF with the same revision is an update for every app
 /// that accepts it.
-pub const ENGINE_REVISION: u32 = 50;
+pub const ENGINE_REVISION: u32 = 58;
 pub const ENGINE_BUNDLE_NAME: &str = if cfg!(any(windows, target_os = "linux")) {
     "OpenCode Browser Engine"
 } else {
@@ -136,6 +136,14 @@ impl Fault {
         !matches!(self, Self::NotPublished)
     }
 
+    /// Whether the engine can simply be started again: it ran and stopped or stopped answering
+    /// (a crash, a hang, a computer out of memory), rather than the download, install or launch
+    /// being unusable. The host respawns one of these on its own (at most once per generation);
+    /// the rest wait for the person.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Stopped { .. } | Self::OutOfMemory | Self::Hung | Self::Exited(_))
+    }
+
     /// `url`'s host, as a fault names it.
     #[cfg(feature = "engine")]
     pub(crate) fn host(url: &str) -> String {
@@ -187,7 +195,8 @@ impl std::fmt::Display for Fault {
 ///             Paused(reason)  Failed(retry_at) ─► Downloading (at retry_at, or Retry)
 ///                                  ▲
 ///                                  └─ the engine process went away, or stopped answering
-///                                     (Retry starts it again; a late answer takes it back)
+///                                     (the next page command starts one fresh engine, or Retry
+///                                     does; a late answer takes it back)
 /// ```
 ///
 /// `Downloading` is the download a page waits for (full speed, one try). A launch that finds no
@@ -275,7 +284,7 @@ impl PauseReason {
 }
 
 /// An engine's version: CEF's three numbers, then the engine revision (`ENGINE_REVISION`).
-/// Written `156.0.26.1` (its folder) or `156.0.26-1` (the index's release version).
+/// Written `158.0.7.49` (its folder) or `158.0.7-49` (the index's release version).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub cef: [u32; 3],
@@ -423,18 +432,123 @@ pub(crate) fn bin_in(version_dir: &Path) -> PathBuf {
     version_dir.join(ENGINE_BUNDLE_NAME).join(ENGINE_BIN_REL)
 }
 
-/// Removes obsolete version folders (keeping `keep`, anything newer, and the newest of each other
-/// revision; Linux keeps `keep` and the newest other version), dead unpacking folders, and unused
-/// cached CEF runtimes. Moves folders aside before removing so running Windows engines stay intact.
+/// Shared OS lock held on `<root>/.<version>.lock` while this process uses `version`, so
+/// another OpenCode instance sweeping old engine versions never removes an active sibling.
+#[cfg(feature = "engine")]
+static ACTIVE_LOCK: std::sync::Mutex<Option<(Version, std::fs::File)>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "engine")]
+fn version_lock_path(root: &Path, version: Version) -> PathBuf {
+    root.join(format!(".{version}.lock"))
+}
+
+/// Acquires and returns a shared OS lock guard on `<root>/.<version>.lock`, re-verifying that
+/// `<root>/<version>` is still complete while locked (used by both active engine pinning and
+/// standalone warm-up spawns without displacing `ACTIVE_LOCK`).
+#[cfg(feature = "engine")]
+pub(crate) fn pin_version_guard(root: &Path, version: Version) -> Result<std::fs::File, String> {
+    let dir = root.join(version.to_string());
+    let path = version_lock_path(root, version);
+    if is_reparse_or_symlink(&path) {
+        return Err("version lock path is a link".to_owned());
+    }
+    const TRIES: usize = 3;
+    let mut attempt = 0;
+    let file = loop {
+        let opened = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
+        match opened {
+            Ok(file) => match file.try_lock_shared() {
+                Ok(()) => break file,
+                Err(_) if attempt + 1 < TRIES => { attempt += 1; std::thread::sleep(std::time::Duration::from_millis(20)); }
+                Err(e) => return Err(format!("lock busy: {e}")),
+            },
+            Err(e) if attempt + 1 < TRIES && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if !is_complete(&dir) {
+        drop(file);
+        return Err("engine version is no longer installed".to_owned());
+    }
+    Ok(file)
+}
+
+/// Acquires and stores the process-wide shared OS lock on `<root>/.<version>.lock`.
+#[cfg(feature = "engine")]
+pub(crate) fn pin_active_version(root: &Path, version: Version) -> Result<(), String> {
+    let dir = root.join(version.to_string());
+    let already = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|(v, _)| *v == version);
+    if already && is_complete(&dir) {
+        return Ok(());
+    }
+    let file = pin_version_guard(root, version)?;
+    let prev = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace((version, file));
+    drop(prev);
+    Ok(())
+}
+
+#[cfg(feature = "engine")]
+fn unpin_active_version(version: Version) {
+    let prev = {
+        let mut guard = ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|(v, _)| *v == version) { guard.take() } else { None }
+    };
+    drop(prev);
+}
+
+/// Acquires an exclusive OS lock on `<root>/.<version>.lock` (creating it if absent) and verifies
+/// any `<dir>/.lock` is unlocked. Returns `None` if locking fails so cleanup never acts unpinned.
+#[cfg(feature = "engine")]
+fn try_lock_unused_version(root: &Path, dir: &Path, version: Version) -> Option<std::fs::File> {
+    if ACTIVE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|(v, _)| *v == version) {
+        return None;
+    }
+    let lock_path = version_lock_path(root, version);
+    if is_reparse_or_symlink(&lock_path) { return None; }
+    let root_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
+    if root_lock.try_lock().is_err() { return None; }
+    let inner_lock = dir.join(".lock");
+    if is_reparse_or_symlink(&inner_lock) { return None; }
+    match std::fs::OpenOptions::new().read(true).write(true).open(&inner_lock) {
+        Ok(file) => { if file.try_lock().is_err() { return None; } drop(file); }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(root_lock)
+}
+
+/// Removes orphaned `.<version>.lock` files whose version folder no longer exists.
+#[cfg(feature = "engine")]
+fn sweep_stale_locks(root: &Path, keep: Version) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(ver_str) = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".lock")) else { continue };
+        let Some(ver) = Version::parse(ver_str) else { continue };
+        if ver == keep || root.join(ver_str).exists() {
+            continue;
+        }
+        let path = entry.path();
+        if is_reparse_or_symlink(&path) {
+            continue;
+        }
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { continue };
+        if file.try_lock().is_ok() {
+            std::fs::remove_file(&path).ok();
+        }
+    }
+}
+
+/// Removes superseded version folders (keeping `keep`, anything newer in `keep`'s revision, any
+/// newer revision, and any version currently locked or running in another instance), dead unpacking
+/// and trash folders, stale partial downloads, and unused cached CEF runtimes. Moves folders aside
+/// before removing so running Windows engines stay intact.
 #[cfg(feature = "engine")]
 pub(crate) fn remove_old(root: &Path, keep: Version) {
     let versions = installed_versions(root);
-    #[cfg(target_os = "linux")]
-    let candidates: Vec<Version> = {
-        let other = versions.iter().copied().filter(|&v| v != keep).max();
-        versions.iter().copied().filter(|&v| v != keep && Some(v) != other).collect()
-    };
-    #[cfg(not(target_os = "linux"))]
     let candidates = net_trust::sidecar::removable_versions(&versions, keep, |v| v.revision);
     for v in candidates {
         let name = v.to_string();
@@ -442,18 +556,29 @@ pub(crate) fn remove_old(root: &Path, keep: Version) {
         if is_reparse_or_symlink(&dir) {
             continue;
         }
+        let Some(lock_guard) = try_lock_unused_version(root, &dir, v) else { continue };
         #[cfg(target_os = "linux")]
         let _executables = {
             let bin = bin_in(&dir);
-            // Linux denies write-open on a running ELF (ETXTBSY) and exec while held open.
-            let open = |path| std::fs::OpenOptions::new().write(true).open(path);
+            // Linux denies write-open on a running ELF (ETXTBSY) and exec while held open;
+            // allow removing incomplete old folders whose binaries are missing.
+            let open = |path: PathBuf| match std::fs::OpenOptions::new().write(true).open(path) {
+                Ok(file) => Ok(Some(file)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
             let Ok(main) = open(bin.clone()) else { continue };
             let Ok(helper) = open(bin.with_file_name("opencode-browser-engine-helper")) else { continue };
             (main, helper)
         };
-        move_dir_to_trash(root, &dir, &name);
+        if move_dir_to_trash(root, &dir, &name) {
+            std::fs::remove_file(version_lock_path(root, v)).ok();
+        }
+        drop(lock_guard);
     }
     sweep_unpacking(root);
+    sweep_partials(root);
+    sweep_stale_locks(root, keep);
     let mut keep_cefs: Vec<[u32; 3]> = installed_versions(root).into_iter().map(|v| v.cef).collect();
     if !keep_cefs.contains(&keep.cef) {
         keep_cefs.push(keep.cef);
@@ -494,12 +619,11 @@ pub fn try_socket_path() -> Result<PathBuf, &'static str> {
     let name = socket_name();
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        // Dedicated private IPC dir; validate ownership and mode 0700 before use.
         let dir = dirs.cache().join("ipc");
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|_| "Couldn't create the browser socket directory.")?;
+        create_private_dir(&dir).map_err(|_| "Couldn't create the browser socket directory.")?;
         let dir = dir.canonicalize().map_err(|_| "Couldn't resolve the browser socket directory.")?;
-        custom_socket(&dir.join(name)).map_err(|_| "The browser IPC directory must be owned by you with mode 0700 and have secure parent directories.")
+        let path = fit_socket(dir.join(name))?;
+        custom_socket(&path).map_err(|_| "The browser IPC directory must be owned by you with mode 0700 and have secure parent directories.")
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -508,35 +632,35 @@ pub fn try_socket_path() -> Result<PathBuf, &'static str> {
     }
 }
 
-/// Longest path `sun_path` accepts (104 bytes on macOS, 108 on Windows, with NUL).
-#[cfg(all(feature = "engine", not(target_os = "linux")))]
+/// Longest path `sun_path` accepts (104 bytes on macOS, 108 on Linux/Windows, with NUL).
+#[cfg(feature = "engine")]
 const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 /// Length of `/s-<16 hex>.sock` appended under the short socket temp dir.
-#[cfg(all(feature = "engine", not(target_os = "linux")))]
+#[cfg(feature = "engine")]
 const SHORT_SOCKET_LEAF: usize = 24;
 
 /// Returns `path` when it fits `sun_path`, else hashes it into a short private per-user temp dir.
-#[cfg(all(feature = "engine", not(target_os = "linux")))]
+#[cfg(feature = "engine")]
 fn fit_socket(path: PathBuf) -> Result<PathBuf, &'static str> {
     const ERR: &str = "Couldn't create the browser socket directory.";
-    if path.as_os_str().len() <= SOCKET_PATH_MAX {
-        return Ok(path);
-    }
+    if path.as_os_str().len() <= SOCKET_PATH_MAX { return Ok(path); }
     let hash = hex_sha256_prefix(path.as_os_str().as_encoded_bytes(), 8);
     let tmp = std::env::temp_dir();
+    #[cfg(target_os = "linux")]
+    let candidate = tmp.join(format!("opencode-browser-{}", user_id()));
+    #[cfg(not(target_os = "linux"))]
     let candidate = tmp.join("opencode-browser");
-    let dir = if candidate.as_os_str().len() + SHORT_SOCKET_LEAF <= SOCKET_PATH_MAX {
-        candidate
-    } else {
-        short_socket_dir(&tmp)
-    };
+    let dir = if candidate.as_os_str().len() + SHORT_SOCKET_LEAF <= SOCKET_PATH_MAX { candidate } else { short_socket_dir(&tmp) };
     create_private_dir(&dir).map_err(|_| ERR)?;
+    #[cfg(target_os = "linux")]
+    let dir = dir.canonicalize().unwrap_or(dir);
     let short = dir.join(format!("s-{hash}.sock"));
-    if short.as_os_str().len() > SOCKET_PATH_MAX {
-        return Err(ERR);
-    }
+    if short.as_os_str().len() > SOCKET_PATH_MAX { return Err(ERR); }
     Ok(short)
 }
+
+#[cfg(all(feature = "engine", target_os = "linux"))]
+fn short_socket_dir(_tmp: &Path) -> PathBuf { PathBuf::from(format!("/tmp/opencode-browser-{}", user_id())) }
 
 /// macOS fallback when `TMPDIR` is too long: system per-user temp dir via `confstr`.
 #[cfg(all(feature = "engine", target_os = "macos"))]
@@ -601,10 +725,11 @@ pub(crate) fn custom_socket(path: &Path) -> Result<PathBuf, &'static str> {
     Ok(path.to_owned())
 }
 
-/// Per-executable socket file name so each app installation runs its own sidecar.
+/// Per-executable, per-`ENGINE_REVISION` socket file name so each app installation runs its own
+/// sidecar and an update that bumps `ENGINE_REVISION` never reattaches to an older sidecar.
 #[cfg(feature = "engine")]
 pub fn socket_name_for(exe: &Path, uid: u32) -> String {
-    format!("browser-{uid}-{}.sock", exe_tag(exe))
+    format!("browser-r{ENGINE_REVISION}-{uid}-{}.sock", exe_tag(exe))
 }
 
 #[cfg(feature = "engine")]
@@ -627,14 +752,14 @@ pub(crate) fn exe_tag(exe: &Path) -> String {
     hex_sha256_prefix(exe.as_os_str().as_encoded_bytes(), 4)
 }
 
-#[cfg(all(feature = "engine", not(target_os = "linux")))]
+#[cfg(feature = "engine")]
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
+    { use std::os::unix::fs::DirBuilderExt; std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?; }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?; }
     Ok(())
 }
 
@@ -644,8 +769,22 @@ pub(crate) fn err_write(err: &std::io::Error) -> Fault {
     if is_storage_full(err) { Fault::DiskFull } else { Fault::Write(err.to_string()) }
 }
 
-/// Removes a damaged or incomplete version safely without following symlinks or Windows junctions.
+/// Removes a damaged or incomplete version safely after acquiring its exclusive version lock,
+/// without following symlinks or Windows junctions. Skips cleanly if another instance holds it.
 #[cfg(feature = "engine")]
 pub(crate) fn discard(root: &Path, version: Version) {
-    discard_dir_to_trash(root, &version.to_string());
+    unpin_active_version(version);
+    let name = version.to_string();
+    let dir = root.join(&name);
+    if is_reparse_or_symlink(&dir) {
+        return;
+    }
+    let Some(lock_guard) = try_lock_unused_version(root, &dir, version) else {
+        return;
+    };
+    discard_dir_to_trash(root, &name);
+    if !dir.exists() {
+        std::fs::remove_file(version_lock_path(root, version)).ok();
+    }
+    drop(lock_guard);
 }

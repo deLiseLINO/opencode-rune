@@ -20,16 +20,25 @@ use crate::{FilesHost, FilesPane, SessionFiles, delimited, html, ops};
 
 /// Global byte budget across all hidden `CodeDocState` syntax-highlight chunks and ready Find
 /// slabs (~25–60 chunks kept warm for rapid switching; drops multi-MiB scrolled highlight caches).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const HIDDEN_HIGHLIGHT_BUDGET: usize = 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const HIDDEN_HIGHLIGHT_BUDGET: usize = 512 * 1024;
 
 /// Global byte budget across all hidden parsed `delimited::Table` and `html::Page` projections
 /// (including their `SlabFind` cell/run indexes).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const HIDDEN_PREVIEW_BUDGET: usize = 4 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const HIDDEN_PREVIEW_BUDGET: usize = 1024 * 1024;
 
 /// Global byte budget across all eligible hidden loaded text `docs` (plus remaining parsed
 /// previews). Typical source files across 4+ tabs stay well under this cap and remain instant to
 /// switch to; multi-MiB monster logs/CSVs/JSONs are evicted oldest-first above it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const HIDDEN_DOC_BUDGET: usize = 16 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const HIDDEN_DOC_BUDGET: usize = 2 * 1024 * 1024;
 
 /// Hidden docs at or above this size are evicted before small source files when enforcing
 /// [`HIDDEN_DOC_BUDGET`], so a single 20 MiB log does not evict dozens of 20 KiB `.rs` tabs.
@@ -93,12 +102,47 @@ impl FilesPane {
                     .saturating_add(k.capacity())
                     .saturating_add(pdf.estimated_bytes(&mut seen_pdfs));
             }
+            docs = docs.saturating_add(ws.diagram.estimated_bytes());
+            if ws.videos.capacity() > 0 {
+                docs = docs.saturating_add(
+                    ws.videos
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(String, crate::video::FileVideo)>() + 1),
+                );
+            }
+            for (k, video) in &ws.videos {
+                docs = docs
+                    .saturating_add(k.capacity())
+                    .saturating_add(video.estimated_bytes());
+            }
             for (k, img) in &ws.images {
                 images = images.saturating_add(k.capacity()).saturating_add(img.decoded_bytes());
             }
+            let btree_set_bytes = |set: &std::collections::BTreeSet<String>| -> usize {
+                set.iter().fold(0usize, |a, s| {
+                    a.saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(s.capacity())
+                })
+            };
+            let tree_bytes = tree_model_bytes(&ws.tree);
+            let search_bytes = search_state_bytes(&ws.search);
+            let mut code_paths_bytes = ws
+                .code_paths
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, crate::code_paths::CodePaths)>() + 1);
+            for (k, cp) in &ws.code_paths {
+                code_paths_bytes = code_paths_bytes
+                    .saturating_add(k.capacity())
+                    .saturating_add(cp.estimated_bytes());
+            }
             paths = paths
                 .saturating_add(count_packed(&ws.known_files))
-                .saturating_add(count_set(&ws.known_dirs));
+                .saturating_add(count_set(&ws.known_dirs))
+                .saturating_add(btree_set_bytes(&ws.expanded_dirs))
+                .saturating_add(btree_set_bytes(&ws.listed_dirs))
+                .saturating_add(tree_bytes)
+                .saturating_add(search_bytes)
+                .saturating_add(code_paths_bytes);
             match &ws.dir_binding {
                 crate::path_index::DirBinding::Unbound(lp) => {
                     paths = paths.saturating_add(lp.estimated_bytes_with(&mut count_packed));
@@ -140,6 +184,7 @@ impl FilesPane {
     /// buffers off the UI thread via `bg-drop`.
     pub fn remove_session(&mut self, id: &str) {
         self.clear_script_pins(id);
+        crate::markdown::evict_session(id);
         let Some(mut sess) = self.sessions.remove(id) else { return };
         for (_, mut doc) in sess.docs.drain() {
             doc.release_buffers_off_ui();
@@ -165,6 +210,10 @@ impl FilesPane {
             || !known_dirs.is_empty()
         {
             opencode_code_view::drop_off_ui((tables, html, pdfs, known_files, known_dirs));
+        }
+        self.maybe_drop_image_cache();
+        if !self.has_open_docs() && crate::markdown::has_trimmable_cache() {
+            crate::markdown::rest_trim_cache();
         }
     }
 }
@@ -302,6 +351,38 @@ impl SessionFiles {
         crate::shrink_if_empty(&mut self.pdfs);
         crate::shrink_if_empty(&mut self.doc_last_used);
         pdf.bytes
+    }
+}
+
+fn tree_model_bytes(tree: &rune_kit::TreeModel<rune_kit::FileNode<bool>>) -> usize {
+    if tree.is_empty() {
+        return 0;
+    }
+    let mut total = tree
+        .len()
+        .saturating_mul(std::mem::size_of::<rune_kit::FileNode<bool>>().saturating_add(64));
+    let mut stack: Vec<&str> = tree.children(None).collect();
+    while let Some(id) = stack.pop() {
+        total = total.saturating_add(id.len());
+        if let Some(node) = tree.get(id) {
+            total = total.saturating_add(node.label().len());
+        }
+        stack.extend(tree.children(Some(id)));
+    }
+    total
+}
+
+fn search_state_bytes(search: &crate::Search) -> usize {
+    match search {
+        crate::Search::Idle => 0,
+        crate::Search::Searching { query, previous } => query
+            .capacity()
+            .saturating_add(previous.capacity().saturating_mul(std::mem::size_of::<String>()))
+            .saturating_add(previous.iter().fold(0usize, |a, s| a.saturating_add(s.capacity()))),
+        crate::Search::Ready { query, files } => query
+            .capacity()
+            .saturating_add(files.capacity().saturating_mul(std::mem::size_of::<String>()))
+            .saturating_add(files.iter().fold(0usize, |a, s| a.saturating_add(s.capacity()))),
     }
 }
 

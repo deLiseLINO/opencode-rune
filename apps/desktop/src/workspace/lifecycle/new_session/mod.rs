@@ -9,11 +9,12 @@
 //! with the prompt restored in the composer.
 
 mod machine;
+#[cfg(not(target_arch = "wasm32"))]
 mod stories;
 
 pub use machine::{FAILED, Starts};
 pub(crate) use machine::Place;
-use machine::{Effect, Event, Held, Start, Why};
+use machine::{Effect, Event, HeaderEvent, Held, Start, Why};
 
 use crate::pickers::PickerHost as _;
 use opencode_kit::client::{Incoming, Prompt, Request, Write};
@@ -108,7 +109,9 @@ impl App {
         // The draft's tab becomes the session's, where it stands.
         let draft = self.promote_draft(id, directory);
         if let Some(tok) = draft.as_deref().or(draft_route.as_deref()) {
-            self.queue.starts.note_launch(id, tok);
+            let header_view_run = (!self.narrow() && session_view::TimelineHost::smooth_timeline(self))
+                .then(|| self.view_runs());
+            self.queue.starts.note_launch(id, tok, header_view_run);
         }
         draft
     }
@@ -124,6 +127,7 @@ impl App {
             let _ = self.queue.starts.step(id, Event::BeginCreating { directory, draft, held, now });
         }
         self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
+        self.pages.mark_exhausted(id);
     }
 
     /// Send on the new-session page, live: the session shows and its start runs its phases,
@@ -146,6 +150,7 @@ impl App {
             let now = *self.clock;
             let _ = self.queue.starts.step(id, Event::BeginCreating { directory, draft, held: Some(held), now });
             self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
+            self.pages.mark_exhausted(id);
             return true;
         }
         // Its row first: a start that has to wait keeps its words in the outbox from now on.
@@ -160,6 +165,7 @@ impl App {
         // server reads while the worktree or MCP setup is still running.
         let effects = self.queue.starts.step(id, Event::Begin { place, draft, held, toggling, now });
         self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
+        self.pages.mark_exhausted(id);
         self.start_effects(id, effects, tx);
         true
     }
@@ -171,9 +177,20 @@ impl App {
         for id in waiting { self.step_start(&id, Event::McpSettled { directory: directory.to_owned(), toggle, ok, now }, tx); }
     }
 
+    pub(crate) fn clear_header_launch(&mut self) {
+        if Tracked::untracked(&self.queue.starts).header_armed() {
+            self.queue.starts.step_header(HeaderEvent::Clear);
+        }
+    }
+
     /// Each frame: reconciles pending starts against outbox/transcript state and rolls back any
     /// phase whose timer ran out.
     pub(crate) fn start_timers(&mut self, tx: &mut Tx) {
+        // Fixture starts have no rollback. Keep every layout pass of the first view armed.
+        if Tracked::untracked(&self.queue.starts).header_armed() {
+            let view_run = self.view_runs();
+            self.queue.starts.step_header(HeaderEvent::Poll { view_run });
+        }
         if !Tracked::untracked(&self.queue.starts).has_any_rollback() { return; }
         self.reconcile_starts(tx);
         if Tracked::untracked(&self.queue.starts).is_empty() { return; }
@@ -255,7 +272,8 @@ impl App {
     /// lost and the session falls outside `Request::Sessions`.
     pub(crate) fn reconnected_starts(&mut self, tx: &mut Tx) {
         let ids: Vec<String> = self.queue.starts.starts.iter()
-            .filter_map(|(id, s)| matches!(s, Start::Creating { .. }).then(|| id.clone()))
+            .filter(|(_, s)| matches!(s, Start::Creating { .. }))
+            .map(|(id, _)| id.clone())
             .collect();
         for id in ids { self.step_start(&id, Event::Probe { force: true }, tx); }
     }
@@ -456,10 +474,12 @@ impl App {
             self.confirm_start_turn(id);
         }
         crate::session_state::known(self, id, tx);
-        if let Source::Live { requests: Some(r), .. } = &*self.source {
-            if !had_info { r.send(Request::Info(id.to_owned())).ok(); }
-            if !self.pages.has_pool() { r.send(Request::Session(id.to_owned())).ok(); }
-            r.send(Request::Inbox(id.to_owned())).ok();
+        if matches!(&*self.source, Source::Live { requests: Some(_), .. }) {
+            if let Source::Live { requests: Some(r), .. } = &*self.source {
+                if !had_info { r.send(Request::Info(id.to_owned())).ok(); }
+                if !self.pages.has_pool() { r.send(Request::Session(id.to_owned())).ok(); }
+            }
+            self.send_inbox_request(id);
             self.list_children(id);
             self.window_opened(id);
             if let Some(dir) = self.session(id).map(|i| i.directory.clone()) {
@@ -505,6 +525,7 @@ impl App {
         let on_session = self.route == Route::here(session.into());
         self.sessions.retain(|s| s.id != session);
         self.transcript_edits.remove(&mut self.transcripts, session);
+        self.pages.forget(session);
         self.inboxes.remove(session);
         self.running.remove(session);
         let draft = draft.unwrap_or_else(crate::tabs::draft_id);

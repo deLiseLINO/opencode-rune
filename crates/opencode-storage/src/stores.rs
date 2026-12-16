@@ -8,6 +8,17 @@ use serde::de::DeserializeOwned;
 use crate::cache::{ColdRead, Doc, Lookup, PostLoadGuard};
 use crate::{Cmd, Loaded, Storage, WindowFrame};
 
+/// Outcome of an atomic compare-and-set claim on a `state` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateClaim {
+    /// Claim won; committed in backing storage (SQLite) and resident in memory.
+    Claimed,
+    /// Predicate declined the claim; carries the existing committed value (if any).
+    Rejected(Option<Arc<str>>),
+    /// Target namespace is not loaded yet or backing storage is unavailable.
+    Unavailable,
+}
+
 /// Namespaced key-value state (`state(name, key, value)`), as Desktop's `platform.storage(name)`.
 /// Values are JSON text.
 pub struct StateStore<'a> {
@@ -17,7 +28,9 @@ pub struct StateStore<'a> {
 impl StateStore<'_> {
     pub fn get(&self, name: &str, key: &str) -> Lookup {
         let lookup = self.storage.cache().get(name, key);
-        if matches!(lookup, Lookup::Pending) && crate::cache::is_cold_boot_row(name, key) {
+        let read_cold = crate::cache::is_cold_boot_row(name, key)
+            || (cfg!(target_arch = "wasm32") && crate::cache::is_launch_boot_row(name, key));
+        if matches!(lookup, Lookup::Pending) && read_cold {
             #[cfg(not(target_arch = "wasm32"))]
             if std::thread::current().name() == Some(crate::WRITER_THREAD) {
                 return Lookup::Pending;
@@ -36,6 +49,35 @@ impl StateStore<'_> {
         match self.get(name, key) {
             Lookup::Ready(v) => v,
             Lookup::Pending => None,
+        }
+    }
+
+    /// Reads the latest committed backing-storage value directly (bypassing the in-memory cache so
+    /// concurrent browser tabs observe each other's `localStorage` writes), falling back to
+    /// [`Self::text`] when backing storage is unavailable.
+    pub fn text_fresh(&self, name: &str, key: &str) -> Option<Arc<str>> {
+        match self.storage.read_state_cold(name, key) {
+            ColdRead::Present(v) => {
+                #[cfg(target_arch = "wasm32")]
+                if !crate::cache::is_cold_boot_row(name, key) {
+                    let mut cache = self.storage.cache();
+                    if !matches!(cache.get(name, key), Lookup::Ready(Some(ref cur)) if *cur == v) {
+                        cache.set(name, key.to_owned(), Some(v.clone()));
+                    }
+                }
+                Some(v)
+            }
+            ColdRead::Absent => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let mut cache = self.storage.cache();
+                    if matches!(cache.get(name, key), Lookup::Ready(Some(_))) {
+                        cache.set(name, key.to_owned(), None);
+                    }
+                }
+                None
+            }
+            ColdRead::Unavailable => self.text(name, key),
         }
     }
 
@@ -69,6 +111,85 @@ impl StateStore<'_> {
         self.put(name, key, None)
     }
 
+    /// Atomically claims `(name, key)` when `can_claim` accepts its current value.
+    /// On SQLite-backed storage this runs a synchronous `BEGIN IMMEDIATE` compare-and-set
+    /// (`INSERT OR IGNORE` / `UPDATE ... WHERE value = ?`, checking `changes == 1`) so sibling
+    /// windows and separate OS processes serialize atomically; in-memory/web falls back to cache.
+    pub fn try_claim(
+        &self,
+        name: &str,
+        key: &str,
+        claim_value: impl Into<Arc<str>>,
+        can_claim: impl FnOnce(Option<&str>) -> bool + Send + 'static,
+    ) -> StateClaim {
+        let claim_value = claim_value.into();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.storage.has_backing() {
+            return self.storage.claim_state_sync(name, key, claim_value, Box::new(can_claim));
+        }
+        let mut cache = self.storage.cache();
+        let current = match cache.get(name, key) {
+            Lookup::Ready(v) => v,
+            Lookup::Pending => return StateClaim::Unavailable,
+        };
+        if !can_claim(current.as_deref()) {
+            return StateClaim::Rejected(current);
+        }
+        cache.set(name, key.to_owned(), Some(claim_value.clone()));
+        let seq = if self.storage.tracks_dirty_state()
+            && (crate::is_lazy_plugin_namespace(name)
+                || crate::cache::is_cold_boot_row(name, key)
+                || crate::cache::is_launch_boot_row(name, key))
+        {
+            cache.mark_state_dirty(name, key)
+        } else {
+            0
+        };
+        self.storage.send(Cmd::State {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            value: Some(claim_value),
+            seq,
+        });
+        drop(cache);
+        self.storage.commit_soon();
+        StateClaim::Claimed
+    }
+
+    /// Atomically deletes `(name, key)` only if its committed value still matches `expected`.
+    /// Runs a synchronous SQLite `DELETE ... WHERE value = ?` (`changes == 1`) inside
+    /// `BEGIN IMMEDIATE` when backed by SQLite; falls back to the cache lock for memory/web.
+    pub fn release_claim(&self, name: &str, key: &str, expected: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.storage.has_backing() {
+            return self.storage.release_state_claim_sync(name, key, expected);
+        }
+        let mut cache = self.storage.cache();
+        match cache.get(name, key) {
+            Lookup::Ready(Some(cur)) if cur.as_ref() == expected => {}
+            _ => return false,
+        }
+        cache.set(name, key.to_owned(), None);
+        let seq = if self.storage.tracks_dirty_state()
+            && (crate::is_lazy_plugin_namespace(name)
+                || crate::cache::is_cold_boot_row(name, key)
+                || crate::cache::is_launch_boot_row(name, key))
+        {
+            cache.mark_state_dirty(name, key)
+        } else {
+            0
+        };
+        self.storage.send(Cmd::State {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            value: None,
+            seq,
+        });
+        drop(cache);
+        self.storage.commit_soon();
+        true
+    }
+
     fn put(&self, name: &str, key: &str, value: Option<Arc<str>>) -> u64 {
         let mut cache = self.storage.cache();
         if matches!(cache.get(name, key), Lookup::Ready(ref v) if *v == value)
@@ -78,7 +199,9 @@ impl StateStore<'_> {
         }
         let revision = cache.set(name, key.to_owned(), value.clone());
         let seq = if self.storage.tracks_dirty_state()
-            && (crate::is_lazy_plugin_namespace(name) || crate::cache::is_cold_boot_row(name, key))
+            && (crate::is_lazy_plugin_namespace(name)
+                || crate::cache::is_cold_boot_row(name, key)
+                || crate::cache::is_launch_boot_row(name, key))
         {
             cache.mark_state_dirty(name, key)
         } else {
@@ -204,6 +327,7 @@ impl DocumentStore<'_> {
                 Lookup::Ready(Some(v))
             }
             Some(Doc::Stored) => Lookup::Pending,
+            Some(Doc::Absent) => Lookup::Ready(None),
             None if cache.docs_index == crate::cache::DocsIndex::Loading => Lookup::Pending,
             None => Lookup::Ready(None),
         }
@@ -229,7 +353,7 @@ impl DocumentStore<'_> {
         let mut cache = self.storage.cache();
         let same = match (cache.docs.get(key), &value) {
             (Some(Doc::Present(old)), Some(new)) => **old == **new,
-            (None, None) => true,
+            (None | Some(Doc::Absent), None) => true,
             _ => false,
         };
         if same {
@@ -237,8 +361,11 @@ impl DocumentStore<'_> {
         }
         let value: Option<Arc<str>> = value.map(Into::into);
         match &value {
-            Some(v) => cache.docs.insert(key.to_owned(), Doc::Present(v.clone())),
-            None => cache.docs.remove(key),
+            Some(v) => { cache.docs.insert(key.to_owned(), Doc::Present(v.clone())); }
+            None if cache.docs_index == crate::cache::DocsIndex::Loading => {
+                cache.docs.insert(key.to_owned(), Doc::Absent);
+            }
+            None => { cache.docs.remove(key); }
         };
         let seq = if self.storage.tracks_dirty_docs() { cache.mark_doc_dirty(key) } else { 0 };
         #[cfg(target_arch = "wasm32")]
@@ -256,7 +383,14 @@ impl DocumentStore<'_> {
 
     /// The keys stored under `prefix` (what's in memory and what waits on disk).
     pub fn keys(&self, prefix: &str) -> Vec<String> {
-        let mut keys: Vec<String> = self.storage.cache().docs.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
+        let mut keys: Vec<String> = self
+            .storage
+            .cache()
+            .docs
+            .iter()
+            .filter(|(k, v)| !matches!(v, Doc::Absent) && k.starts_with(prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
         // Map keys are unique, so an unstable sort gives the same order without its scratch buffer.
         keys.sort_unstable();
         keys

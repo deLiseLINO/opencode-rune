@@ -13,33 +13,138 @@ pub use opencode_search::file_rank::{
     parse_path_and_line,
 };
 
+std::thread_local! {
+    /// Per-`FilesPane` (`Weak<Cell<[f32; 2]>>` of `pane.stage_size`) tracked version at which
+    /// `any_paths_building()` is false, zero sessions own videos or `Decode::Decoding` images,
+    /// and zero sessions have active `tree_load` / `tree_refresh` work. Keying on `Weak` prevents
+    /// pointer-reuse ABA across windows, and caching strictly the zero-video / zero-decoding /
+    /// zero-tree-work case guarantees zero stale skips on interior-mutable video/image updates.
+    static CLEAN_SESSION_WORK: std::cell::RefCell<Vec<(std::rc::Weak<std::cell::Cell<[f32; 2]>>, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn clean_session_work_hit(pane_key: &std::rc::Rc<std::cell::Cell<[f32; 2]>>, files_ver: u64) -> bool {
+    if files_ver == 0 {
+        return false;
+    }
+    let ptr = std::rc::Rc::as_ptr(pane_key);
+    CLEAN_SESSION_WORK.with_borrow(|entries| {
+        entries.iter().any(|(w, v)| *v == files_ver && std::ptr::eq(w.as_ptr(), ptr))
+    })
+}
+
+fn mark_clean_session_work(pane_key: &std::rc::Rc<std::cell::Cell<[f32; 2]>>, files_ver: u64) {
+    if files_ver == 0 {
+        return;
+    }
+    let ptr = std::rc::Rc::as_ptr(pane_key);
+    CLEAN_SESSION_WORK.with_borrow_mut(|entries| {
+        entries.retain(|(w, _)| w.strong_count() > 0);
+        if let Some((_, v)) = entries.iter_mut().find(|(w, _)| std::ptr::eq(w.as_ptr(), ptr)) {
+            *v = files_ver;
+        } else {
+            entries.push((std::rc::Rc::downgrade(pane_key), files_ver));
+        }
+        if entries.capacity() > 16 && entries.len() <= 4 {
+            entries.shrink_to(4);
+        }
+    });
+}
+
 impl crate::FilesPane {
-    /// True when any file-pane worker, decode, tree load/refresh, watch transition, or video
-    /// surface has pending work that must poll on `PollMode::Quiet` ticks instead of deferring.
-    pub fn has_pending_work(&self) -> bool {
+    /// O(1) check of non-session fields that can become active without bumping `Tracked<FilesPane>`.
+    #[inline]
+    fn has_direct_pending_work(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let loading_auth_video = self.auth_videos.has_loading();
         #[cfg(target_arch = "wasm32")]
         let loading_auth_video = false;
         loading_auth_video
+            || self.fullscreen_video_needs_reconcile()
             || self.pending_dir_batches.get() > 0
-            || self.any_paths_building()
             || self.reads.has_active()
             || self.find_fetch.is_pending()
             || self.shown != self.shown_watched
             || !self.pending_mounted_images.borrow().is_empty()
             || !self.pending_script_reads.borrow().is_empty()
-            || self.sessions.values().any(|ws| {
-                ws.videos.values().any(crate::video::FileVideo::has_pending_work)
-                    || ws.images.values().any(crate::image::FileImage::lands)
-                    || matches!(ws.tree_load, crate::TreeLoad::Loading { .. } | crate::TreeLoad::RetryWait { .. })
-                    || matches!(
-                        ws.tree_refresh,
-                        crate::TreeRefresh::Scheduled { .. }
-                            | crate::TreeRefresh::Running { .. }
-                            | crate::TreeRefresh::RunningStale { .. }
-                    )
-            })
+            || crate::markdown::has_pending_fence_syntax()
+    }
+
+    /// True when any file-pane worker, decode, tree load/refresh, watch transition, or video
+    /// surface has pending work that must poll on `PollMode::Quiet` ticks instead of deferring.
+    pub fn has_pending_work(&self) -> bool {
+        self.has_pending_work_versioned(0)
+    }
+
+    /// Versioned O(1) variant of [`Self::has_pending_work`]: skips scanning `shared_dirs` and
+    /// `sessions` once `files_ver` is certified clean (zero videos, zero decoding images, zero
+    /// building path indexes, and zero active tree loads/refreshes).
+    pub fn has_pending_work_versioned(&self, files_ver: u64) -> bool {
+        if self.has_direct_pending_work() {
+            return true;
+        }
+        if self.sessions.is_empty() && self.shared_dirs.is_empty() {
+            return false;
+        }
+        if clean_session_work_hit(&self.stage_size, files_ver) {
+            return false;
+        }
+        if self.any_paths_building() {
+            return true;
+        }
+        let mut any_work = false;
+        let mut certifiable_clean = true;
+        for ws in self.sessions.values() {
+            if !ws.videos.is_empty() {
+                certifiable_clean = false;
+                if ws.videos.values().any(crate::video::FileVideo::has_pending_work) {
+                    any_work = true;
+                    break;
+                }
+            }
+            // Check `is_pending()` before `lands()` (matching `poll.rs`) so an image finishing
+            // decode between the two checks cannot make both return `false` and certify clean.
+            for img in ws.images.values() {
+                if img.is_pending() {
+                    certifiable_clean = false;
+                } else if img.lands() {
+                    any_work = true;
+                    certifiable_clean = false;
+                    break;
+                }
+            }
+            if any_work {
+                break;
+            }
+            if matches!(ws.tree_load, crate::TreeLoad::Loading { .. } | crate::TreeLoad::RetryWait { .. })
+                || matches!(
+                    ws.tree_refresh,
+                    crate::TreeRefresh::Scheduled { .. }
+                        | crate::TreeRefresh::Running { .. }
+                        | crate::TreeRefresh::RunningStale { .. }
+                )
+            {
+                any_work = true;
+                certifiable_clean = false;
+                break;
+            }
+        }
+        if !any_work && certifiable_clean {
+            mark_clean_session_work(&self.stage_size, files_ver);
+        }
+        any_work
+    }
+
+    /// True when `files.poll` has zero pending work and zero live videos or in-flight image
+    /// decodes that could wake asynchronously without bumping `files_ver` (O(1) on certified frames).
+    pub fn is_certifiable_quiet(&self, files_ver: u64) -> bool {
+        if self.has_direct_pending_work() {
+            return false;
+        }
+        if self.sessions.is_empty() && self.shared_dirs.is_empty() {
+            return true;
+        }
+        clean_session_work_hit(&self.stage_size, files_ver)
     }
 }
 
@@ -149,11 +254,37 @@ fn location(directory: &str) -> String {
     format!("location%5Bdirectory%5D={}", percent_encode(directory))
 }
 
-/// A read's payload: the file's bytes, `Missing` for a 404, else the failure.
+/// Elevated remote read limit for raster images (`128 MiB` native; `64 MiB` wasm32).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_REMOTE_IMAGE_BYTES: u64 = 128 << 20;
+#[cfg(target_arch = "wasm32")]
+const MAX_REMOTE_IMAGE_BYTES: u64 = 64 << 20;
+
+/// Explicit byte budget for binary preview types that legitimately exceed the `16 MiB` inline
+/// `/api/fs/read/` code-viewer cap (PDFs up to `MAX_PDF_BYTES`, images up to
+/// `MAX_REMOTE_IMAGE_BYTES`).
+fn file_read_limit(path: &str) -> Option<u64> {
+    if super::pdf::is_pdf(path) {
+        Some(super::pdf::MAX_PDF_BYTES as u64)
+    } else if super::image::is_image(path) {
+        Some(MAX_REMOTE_IMAGE_BYTES)
+    } else {
+        None
+    }
+}
+
+/// A read's payload: the file's bytes, `Missing` for a 404, `PdfTooLarge` when a remote PDF
+/// exceeds `MAX_PDF_BYTES`, else the failure.
 fn read_payload(path: &str, read: Result<Vec<u8>, opencode_kit::wire_error::WireError>) -> FilePayload {
     match read {
         Ok(bytes) => payload(path, bytes),
         Err(e) if e.status() == Some(404) => FilePayload::Missing,
+        Err(opencode_kit::wire_error::WireError {
+            kind: opencode_kit::wire_error::WireKind::TooLarge { limit, length },
+            ..
+        }) if super::pdf::is_pdf(path) => {
+            FilePayload::PdfTooLarge(usize::try_from(length.unwrap_or(limit)).unwrap_or(usize::MAX))
+        }
         Err(e) => FilePayload::Failed(e),
     }
 }
@@ -162,8 +293,13 @@ pub fn fetch_live_file_payload(server: &Server, directory: &str, path: &str) -> 
     if is_virtual_skill(path) {
         return fetch_skill_file(server, directory, path);
     }
+    let limit = file_read_limit(path);
     if is_machine_file(path) {
-        return read_payload(path, server.machine_file(path));
+        let res = match limit {
+            Some(max) => server.machine_file_with_limit(path, max),
+            None => server.machine_file(path),
+        };
+        return read_payload(path, res);
     }
     // A file outside the session's folder is read with its own folder as the Location and its
     // name as the path, as Desktop reads it (`/api/fs/read/todo.md?location[directory]=<folder>`).
@@ -173,7 +309,12 @@ pub fn fetch_live_file_payload(server: &Server, directory: &str, path: &str) -> 
     } else {
         (directory, path)
     };
-    read_payload(path, server.get_bytes(&format!("/api/fs/read/{}?{}", encode_fs_path(path), location(directory))))
+    let url = format!("/api/fs/read/{}?{}", encode_fs_path(path), location(directory));
+    let res = match limit {
+        Some(max) => server.get_bytes_with_limit(&url, max),
+        None => server.get_bytes(&url),
+    };
+    read_payload(path, res)
 }
 
 /// What the viewer shows of file `path`'s `bytes`: a picture, a table, a page, text, or a

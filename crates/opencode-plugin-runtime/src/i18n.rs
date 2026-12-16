@@ -174,6 +174,7 @@ pub fn build(
 /// answered from maps in the VM: a render asks for the same few strings every time it runs,
 /// and a map lookup costs far less than a call into the host. [`clear_vm`] empties them when
 /// the interface language changes.
+#[cfg(not(target_arch = "wasm32"))]
 const REMEMBERED: &str = r#"
 return (function(hostT, hostN, hostD) {
   let texts = new Map();
@@ -267,7 +268,10 @@ fn remembered(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
     let host_t = ctx.obj_get(obj, binding::KEY_T).unwrap_or(Val::UNDEFINED);
     let host_n = ctx.obj_get(obj, binding::KEY_NUMBER).unwrap_or(Val::UNDEFINED);
     let host_d = ctx.obj_get(obj, binding::KEY_DATE).unwrap_or(Val::UNDEFINED);
+    #[cfg(not(target_arch = "wasm32"))]
     let out = crate::chunk::eval_call(ctx, "=I18n", REMEMBERED, &[host_t, host_n, host_d])?;
+    #[cfg(target_arch = "wasm32")]
+    let out = crate::chunk::eval_call_precompiled(ctx, "=I18n", &[host_t, host_n, host_d])?;
     for k in [binding::KEY_T, binding::KEY_NUMBER, binding::KEY_DATE] {
         let m = ctx
             .obj_get(out, k)
@@ -407,12 +411,22 @@ fn translate(ctx: &mut HostCtx<'_>, catalogs: &Catalogs, key: &str, args: Option
     let host_plural = |n: f64| {
         opencode_i18n::lookup_plural(key, n.abs().round() as u64).map(str::to_owned)
     };
+    let own_plural = |n: f64| {
+        let lang_cat = category(n).as_str();
+        catalogs
+            .get(lang, &format!("{key}.{lang_cat}"))
+            .or_else(|| catalogs.get(lang, &format!("{key}.other")))
+            .map(|s| s.into_owned())
+            .or_else(|| {
+                let en_cat = if n.abs().round() as u64 == 1 { "one" } else { "other" };
+                catalogs
+                    .get("en", &format!("{key}.{en_cat}"))
+                    .or_else(|| catalogs.get("en", &format!("{key}.other")))
+                    .map(english)
+            })
+    };
     let text = count
-        .and_then(|n| {
-            own(&format!("{key}.{}", category(n).as_str()))
-                .or_else(|| own(&format!("{key}.other")))
-                .or_else(|| host_plural(n))
-        })
+        .and_then(|n| own_plural(n).or_else(|| host_plural(n)))
         .or_else(|| own(key))
         .or_else(|| opencode_i18n::lookup(key).map(str::to_owned))
         .unwrap_or_else(|| key.to_owned());

@@ -92,6 +92,11 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
     fn narrow_width(&self) -> f32 {
         390.0
     }
+    /// Whether the narrow mobile view is currently showing the Terminal panel (`terminal:*`)
+    /// with no narrow drawer or Settings overlay covering it.
+    fn narrow_terminal_active(&self) -> bool {
+        false
+    }
 
     /// Live look-and-feel knobs (`TERM_FONT`, `TERM_SIZE`).
     fn knobs(&self) -> &Knobs;
@@ -265,6 +270,11 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
     /// Closes side tab `key` in the active session's panel strip.
     fn close_side_tab(&mut self, key: &str, tx: &mut Tx) {
         let _ = (key, tx);
+    }
+    /// Closes side tab `key` in response to a keyboard close shortcut (`⌘W` / `Ctrl+W`),
+    /// arming the host's close-tab guard when closing it empties its panel region.
+    fn close_side_tab_from_key(&mut self, key: &str, tx: &mut Tx) {
+        self.close_side_tab(key, tx);
     }
     /// Forwards a tab-title drag gesture to the host's side-panel tab strip.
     fn side_tab_gesture(&mut self, key: &str, title: &str, draggable: bool, shown: bool, drag: &Drag, tx: &mut Tx) {

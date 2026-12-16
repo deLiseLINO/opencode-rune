@@ -1,11 +1,13 @@
 //! Side region per-session state, resolved strip projection, and query helpers.
 
 mod actions;
+mod close_guard;
 pub mod flight;
 mod focus;
 mod resolve;
 pub mod width_hold;
 
+pub use close_guard::{CLOSE_TAB_GUARD_QUIET_SECS, CloseTabGuard, CloseTabGuardEffect, CloseTabGuardEvent};
 pub use focus::{FocusMode, SideFocus, SideFocusEvent};
 pub use width_hold::{MouseClose, StripScroll, StripWidthHold, WidthHoldEvent, release_pane_width_hold, release_strip_width_holds};
 
@@ -38,6 +40,8 @@ pub const SPLIT_DEFAULT_RATIO: f32 = 0.5;
 pub const BOTTOM_DEFAULT_H: f32 = 280.0;
 /// `BOTTOM_PANE_HEIGHT_MIN` (`session/screen.tsx`).
 pub const BOTTOM_MIN_H: f32 = 120.0;
+/// Closed sessions retained in `SideState::sessions` for undo-reopen; kept sessions are never evicted.
+const MAX_CLOSED_SESSIONS: usize = 128;
 
 /// One session's side region, as Desktop keeps it per shell tab (`TabRegions`): whether its
 /// panes show, its strip, and the sizes the user dragged (none until they do).
@@ -223,68 +227,6 @@ impl EdgeFlight {
     }
 }
 
-/// Guards against a held or repeated `⌘W` closing the session tab right after emptying the side
-/// region (`packages/app/src/session/commands/machine.ts` `CloseTabGuardState`,
-/// `packages/app/src/session/commands/use-session-commands.tsx:161-213,464-482`).
-///
-/// Opening a side/bottom tab or reopening the side region disarms it, matching Desktop's
-/// `layout.synced` (`machine.ts:220-225`) and `file.close` `when` guard (`use-session-commands.tsx:470`),
-/// so a tab opened by pointer or menu is closed normally by the next `⌘W`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CloseTabGuard {
-    #[default]
-    Disarmed,
-    /// Armed after `⌘W` closed the side region's last tab; swallows repeated `⌘W` until another
-    /// key is pressed or a foreground user action opens/focuses a panel tab or region.
-    Armed,
-}
-
-/// Events driving [`CloseTabGuard`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseTabGuardEvent {
-    /// Closing a tab via `⌘W` emptied or shut the side region.
-    Emptied,
-    /// A key event reached the panels key handler (`is_close`: matches `Bind::TabClose`).
-    KeyDown { is_close: bool },
-    /// A foreground action opened/selected a panel tab or reopened/focused the side region.
-    RegionOpened,
-}
-
-/// Effects returned by [`CloseTabGuard::step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseTabGuardEffect {
-    /// Swallow this `⌘W` so it does not fall through and close the session tab.
-    Swallow,
-    /// Let the key continue normally.
-    Pass,
-}
-
-impl CloseTabGuard {
-    pub fn is_armed(self) -> bool {
-        matches!(self, Self::Armed)
-    }
-
-    /// Pure transition: computes `(next_state, effect)` without mutating `self`.
-    pub fn next(self, event: CloseTabGuardEvent) -> (Self, CloseTabGuardEffect) {
-        match (self, event) {
-            (_, CloseTabGuardEvent::Emptied) => (Self::Armed, CloseTabGuardEffect::Pass),
-            (Self::Armed, CloseTabGuardEvent::KeyDown { is_close: true }) => (Self::Armed, CloseTabGuardEffect::Swallow),
-            (Self::Armed, CloseTabGuardEvent::KeyDown { is_close: false } | CloseTabGuardEvent::RegionOpened) => {
-                (Self::Disarmed, CloseTabGuardEffect::Pass)
-            }
-            (Self::Disarmed, CloseTabGuardEvent::KeyDown { .. } | CloseTabGuardEvent::RegionOpened) => {
-                (Self::Disarmed, CloseTabGuardEffect::Pass)
-            }
-        }
-    }
-
-    pub fn step(&mut self, event: CloseTabGuardEvent) -> CloseTabGuardEffect {
-        let (next, effect) = self.next(event);
-        *self = next;
-        effect
-    }
-}
-
 /// Saved keyboard focus snapshot held while a background tab open runs ([`keeping_keyboard`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedKeyboardFocus {
@@ -351,6 +293,14 @@ fn alloc_window_id() -> u32 {
     }
 }
 
+/// Drawn window-point bounds (`El::on_drawn_layout_tx`) of open panel regions and menus.
+#[derive(Default)]
+pub struct PanelDrawnRects {
+    pub side: Cell<Option<[f32; 4]>>,
+    pub bottom: Cell<Option<[f32; 4]>>,
+    pub menu: Cell<Option<[f32; 4]>>,
+}
+
 pub struct SideState {
     /// Stable non-zero per-window slot identity used by retained presentation layers.
     pub(crate) window_id: u32,
@@ -368,6 +318,9 @@ pub struct SideState {
     pub empty_span: EmptySpan,
     /// The window's width at the last layout, for sizes estimated outside the view.
     pub laid_w: Cell<f32>,
+    /// Drawn window-point bounds (`El::on_drawn_layout_tx`) of the side panel, bottom dock, and
+    /// active side menu, read synchronously by input handlers (`on_any_press`).
+    pub drawn_rects: PanelDrawnRects,
     /// Whether the left sidebar's flight is moving the side region's edge, so its contents glide
     /// with the edge rather than land at once.
     pub edge_flight: EdgeFlight,
@@ -408,6 +361,8 @@ pub struct SideState {
     /// Sessions that mounted the side region while `shared_open` was true (transient, for smooth close).
     pub shared_mounted: HashSet<String>,
     pub sessions: HashMap<String, SessionSideState>,
+    /// Most-recently-closed order for closed `sessions` entries retained up to `MAX_CLOSED_SESSIONS`.
+    pub closed_order: Vec<String>,
     pub adding: Vec<NewTabEntry>,
     pub chosen_new_tab: HashMap<SessionPane, String>,
     pub compact: crate::width::CompactState,
@@ -441,6 +396,104 @@ impl SideState {
             r.session_id == sid && r.strip.iter().any(|e| e.pane == pane && !e.tab.hidden)
         })
     }
+
+    /// Steps `edge_flight` while recording a non-structural `resize_only` bump so
+    /// `panels::structural_version` and `panel_tabs_stamp` stay constant across sidebar toggles.
+    pub fn step_edge_flight(&mut self, event: EdgeFlightEvent) -> Option<EdgeFlightEffect> {
+        self.resize_only.record(None);
+        self.edge_flight.step(event)
+    }
+
+    /// Whether `self` retains transient state or unrecorded close order for closed session `sid`.
+    pub fn has_prunable_transient_session(&self, sid: &str) -> bool {
+        self.sessions
+            .get(sid)
+            .is_some_and(|st| st.closed.capacity() > st.closed.len() || self.closed_order.last().map(String::as_str) != Some(sid))
+            || self.shared_mounted.contains(sid)
+            || self.adding.iter().any(|n| n.session_id == sid)
+            || self.closing.session() == Some(sid)
+    }
+
+    /// Whether `self` has transient allocations or closed `sessions` beyond `MAX_CLOSED_SESSIONS`.
+    pub fn has_prunable_transient_sessions(&self, keep: impl Fn(&str) -> bool) -> bool {
+        let sliding = self.closing.session();
+        let prunable = |sid: &str| sliding != Some(sid) && !keep(sid);
+        let closed_count = self.sessions.keys().filter(|id| prunable(id)).count();
+        closed_count > MAX_CLOSED_SESSIONS
+            || self.sessions.capacity() > self.sessions.len().max(16).saturating_mul(2)
+            || self.closed_order.iter().any(|id| !prunable(id) || !self.sessions.contains_key(id))
+            || self.sessions.iter().any(|(id, st)| prunable(id) && st.closed.capacity() > st.closed.len())
+            || self.shared_mounted.iter().any(|id| prunable(id))
+            || self.adding.iter().any(|n| prunable(&n.session_id))
+    }
+
+    /// Releases transient allocations for closed session `sid` and records close recency for LRU.
+    pub fn forget_transient_session(&mut self, sid: &str) -> bool {
+        let mut changed = false;
+        if let Some(st) = self.sessions.get_mut(sid) {
+            if st.closed.capacity() > st.closed.len() {
+                st.closed.shrink_to_fit();
+                changed = true;
+            }
+            if self.closed_order.last().map(String::as_str) != Some(sid) {
+                self.closed_order.retain(|id| id != sid);
+                self.closed_order.push(sid.to_owned());
+                changed = true;
+            }
+        }
+        changed |= self.shared_mounted.remove(sid);
+        let prev_adding = self.adding.len();
+        self.adding.retain(|n| n.session_id != sid);
+        changed |= self.adding.len() != prev_adding;
+        if self.closing.session() == Some(sid) {
+            self.closing = closing::State::Idle;
+            changed = true;
+        }
+        if changed { self.shrink_transient_maps(); }
+        changed
+    }
+
+    /// Releases transient allocations and bounds closed `self.sessions` entries to `MAX_CLOSED_SESSIONS`
+    /// (preserving 100% of `keep` sessions, any `closing` hold, and most-recently-closed undo tabs).
+    pub fn retain_transient_sessions(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+        let sliding = self.closing.session().map(str::to_owned);
+        let kept = |sid: &str| sliding.as_deref() == Some(sid) || keep(sid);
+        let prev_order = self.closed_order.len();
+        self.closed_order.retain(|id| !kept(id) && self.sessions.contains_key(id));
+        let mut changed = self.closed_order.len() != prev_order;
+        if self.sessions.keys().filter(|id| !kept(id)).count() > MAX_CLOSED_SESSIONS {
+            let mut keep_closed: HashSet<String> = self.closed_order.iter().rev().take(MAX_CLOSED_SESSIONS).cloned().collect();
+            if keep_closed.len() < MAX_CLOSED_SESSIONS {
+                let mut rest: Vec<String> = self.sessions.keys().filter(|id| !kept(id) && !keep_closed.contains(id.as_str())).cloned().collect();
+                rest.sort_unstable();
+                keep_closed.extend(rest.into_iter().rev().take(MAX_CLOSED_SESSIONS - keep_closed.len()));
+            }
+            let prev = self.sessions.len();
+            self.sessions.retain(|id, _| kept(id) || keep_closed.contains(id.as_str()));
+            self.closed_order.retain(|id| self.sessions.contains_key(id));
+            changed |= self.sessions.len() != prev;
+        }
+        for (id, st) in &mut self.sessions {
+            if !kept(id) && st.closed.capacity() > st.closed.len() { st.closed.shrink_to_fit(); changed = true; }
+        }
+        let (prev_m, prev_a) = (self.shared_mounted.len(), self.adding.len());
+        self.shared_mounted.retain(|id| kept(id));
+        self.adding.retain(|n| kept(&n.session_id));
+        changed |= self.shared_mounted.len() != prev_m || self.adding.len() != prev_a;
+        self.shrink_transient_maps();
+        changed
+    }
+
+    fn shrink_transient_maps(&mut self) {
+        if self.sessions.is_empty() && self.sessions.capacity() > 0 { self.sessions.shrink_to_fit(); }
+        else if self.sessions.capacity() > self.sessions.len().max(16).saturating_mul(2) { let n = self.sessions.len(); self.sessions.shrink_to(n); }
+        if (self.closed_order.is_empty() && self.closed_order.capacity() > 4)
+            || self.closed_order.capacity() > self.closed_order.len().max(16).saturating_mul(2)
+        { self.closed_order.shrink_to_fit(); }
+        if self.shared_mounted.is_empty() { self.shared_mounted.shrink_to_fit(); }
+        else if self.shared_mounted.capacity() > self.shared_mounted.len().max(8).saturating_mul(2) { let n = self.shared_mounted.len(); self.shared_mounted.shrink_to(n); }
+        if self.adding.is_empty() && self.adding.capacity() > 4 { self.adding.shrink_to_fit(); }
+    }
 }
 
 impl Default for SideState {
@@ -451,6 +504,7 @@ impl Default for SideState {
             bottom_resize: Default::default(), resize_only: Default::default(), live_drag: Default::default(), live_size: Default::default(),
             empty_span: EmptySpan::Outside,
             laid_w: Cell::new(1280.0),
+            drawn_rects: PanelDrawnRects::default(),
             edge_flight: EdgeFlight::Idle,
             pane_flight: Cell::new(flight::PaneFlight::Idle),
             pane_drag: Default::default(),
@@ -468,6 +522,7 @@ impl Default for SideState {
             shared_open: None,
             shared_mounted: HashSet::new(),
             sessions: HashMap::new(),
+            closed_order: Vec::new(),
             adding: Vec::new(),
             chosen_new_tab: HashMap::new(),
             compact: Default::default(),

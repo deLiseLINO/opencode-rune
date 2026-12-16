@@ -4,6 +4,7 @@ pub use opencode_feature_settings::*;
 
 mod feature;
 mod updater_fallback;
+#[cfg(not(target_arch = "wasm32"))]
 mod stories;
 
 pub use feature::SettingsFeature;
@@ -149,6 +150,7 @@ impl SettingsHost for App {
         fn set_text_renderer(&mut self, renderer: TextRenderer);
         fn set_renderer(&mut self, renderer: Renderer);
         fn active_renderer(&self) -> rune::RendererKind;
+        fn render_tier(&self) -> Option<rune::RenderTier>;
         fn integrations(&self, dir: Option<&str>) -> Option<&[std::sync::Arc<Integration>]>;
         fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx);
         fn sync_mcp(&mut self, dir: &str);
@@ -162,10 +164,8 @@ impl SettingsHost for App {
         fn project_has_unread(&self, project: &Project) -> bool;
         fn clear_project_notifications(&mut self, project: &Project, tx: &mut Tx);
     }
-    crate::kernel::forward_self_to!(session_view::copied =>
-        fn is_copied(&self, key: &str) -> bool = is_copied;
-        fn mark_copied(&mut self, key: &str, tx: &mut Tx) = mark_copied;
-    );
+    fn is_copied(&self, key: &str) -> bool { App::copied(self, key) }
+    fn mark_copied(&mut self, key: &str, tx: &mut Tx) { App::mark_copied(self, key, tx); }
     crate::kernel::forward_self_to!(crate::servers::registry =>
         fn server_is_hidden(&self, key: &ServerKey) -> bool = is_hidden;
         fn server_can_hide(&self, key: &ServerKey) -> bool = can_hide;
@@ -244,6 +244,7 @@ impl SettingsHost for App {
                 return;
             }
             crate::storage::flush(opencode_storage::FlushReason::Close, true);
+            crate::appearance::sync_renderer_boot_marker_on_save(self.settings.renderer, self.persists());
             crate::background_notice::mark_relaunch();
             tx.relaunch();
         }
@@ -549,9 +550,11 @@ impl SettingsHost for App {
     }
 
     fn before_settings_open(&mut self) {
+        self.clear_header_launch();
         self.close_picker(false);
         self.close_switcher(false);
         self.composer.focused = false;
+        crate::shell::navigation::groups::commit_rename(self);
     }
 
     fn try_navigate_back_from_settings(&mut self, tx: &mut Tx) -> bool {
@@ -559,6 +562,9 @@ impl SettingsHost for App {
     }
 
     fn restore_focus_after_settings_close(&mut self, tx: &mut Tx) {
+        if self.window.focused {
+            crate::notifications::seen_routed(self);
+        }
         if self.has_composer() && crate::auto_focus_composer(tx) {
             self.composer.focused = true;
         } else {
@@ -583,6 +589,7 @@ impl SettingsHost for App {
     fn on_settings_changed(&mut self) {
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         crate::servers::sync_local_server_disabled(self.settings.disable_local_server, self.persists());
+        crate::appearance::sync_renderer_boot_marker_on_save(self.settings.renderer, self.persists());
         if !self.window.id.is_empty() {
             crate::windows::sync_settings(&self.window.id, &self.settings);
         }

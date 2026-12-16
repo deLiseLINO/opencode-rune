@@ -389,6 +389,16 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         let _ = path;
         false
     }
+    /// Whether video full screen may also transition the host window into OS/browser full screen
+    /// (`false` inside embedded story stages).
+    fn can_toggle_window_full_screen(&self) -> bool {
+        true
+    }
+    /// Whether a competing full-page screen, command switcher, or modal dialog is open so video
+    /// full screen should dismiss instead of occluding it.
+    fn fullscreen_blocked_by_overlay(&self) -> bool {
+        false
+    }
     /// Whether session `sid` can open workspace files (such as open-codec WebM/Ogg videos) in an
     /// isolated `oc-preview://` browser tab.
     fn can_preview_in_browser(&self, sid: &str) -> bool {
@@ -399,6 +409,10 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Lands at once in an open side region; a closed one flies open (`show_pane_tab`).
     fn open_workspace_preview(&mut self, sid: &str, rel_path: &str, tx: &mut Tx) {
         let _ = (sid, rel_path, tx);
+    }
+    /// A clicked absolute HTML link. Fall back to Files if no isolated pane is available.
+    fn try_open_outside_html(&mut self, _sid: &str, _path: &str, _tx: &mut Tx) -> bool {
+        false
     }
     /// Opens `href` as an isolated `artifact://` preview tab if it targets an artifact on the active server.
     fn try_open_artifact_link(&mut self, sid: &str, href: &str) -> bool {

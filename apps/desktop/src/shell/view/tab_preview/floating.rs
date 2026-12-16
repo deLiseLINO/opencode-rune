@@ -19,15 +19,8 @@ mod imp {
     pub(in super::super) static TAB_PREVIEW_POPUP: Slot<TabPreviewPopup> = Slot::new();
 
     #[derive(Clone, Default)]
-    pub(crate) struct PopupBridge;
+    pub(in super::super) struct PopupBridge;
 
-    impl PopupBridge {
-        pub(crate) fn new() -> Self {
-            Self
-        }
-    }
-
-    pub(crate) fn install(_: &mut App, _: PopupBridge) {}
     pub(in super::super) fn setup_waker(_: &mut App, _: rune::Waker) {}
 
     #[inline]
@@ -41,7 +34,6 @@ mod imp {
     }
 
     pub(crate) fn trim_idle(_: &App) {}
-    pub(crate) fn on_window_focus(_: &mut App, _: bool, _: &mut Tx) {}
 
     pub(crate) fn on_visibility(s: &mut App, shown: bool, tx: &mut Tx) {
         if !shown {
@@ -73,7 +65,6 @@ mod imp {
     }
 
     pub(in super::super) fn stage_none(_: &App) {}
-    pub(crate) fn on_frame_drawn(_: &App) {}
 
     pub(in super::super) fn poll(_: &mut App, _: f64, _: &mut Tx) -> (bool, Option<String>) {
         (false, None)
@@ -249,6 +240,34 @@ mod imp {
         inner.nudge_wake();
     }
 
+    fn dismiss_now(app: &App, tx: &mut Tx) {
+        let Some(slot) = app.kernel.slots.try_untracked(&TAB_PREVIEW_POPUP) else {
+            return;
+        };
+        let mut guard = slot.bridge.inner.borrow_mut();
+        let inner = &mut *guard;
+        if inner.flush_pending_release() {
+            if step_retry_wake(&mut inner.retry_wake, None) == RetryWakeEffect::Cancel {
+                tx.cancel_wake(POPUP_RETRY_WAKE_KEY);
+            }
+            return;
+        }
+        inner.staged = StagedState::Idle;
+        inner.deferred_parent = DeferredParentReaction::None;
+        let effects = inner.dismiss_floating();
+        if !effects.is_empty() {
+            let win_id = &rune::Tracked::untracked(&app.window).id;
+            let _ = inner.run_effects(win_id, effects);
+            let _ = inner.drain_notifications(win_id);
+        }
+        if inner.state.is_closed()
+            && inner.host.as_ref().is_none_or(|h| !h.has_live_popups())
+            && step_retry_wake(&mut inner.retry_wake, None) == RetryWakeEffect::Cancel
+        {
+            tx.cancel_wake(POPUP_RETRY_WAKE_KEY);
+        }
+    }
+
     pub(in super::super) fn sync_previewed(app: &App, active: Option<(&str, &str)>, tx: &mut Tx) {
         let Some(slot) = app.kernel.slots.try_untracked(&TAB_PREVIEW_POPUP) else {
             return;
@@ -269,11 +288,18 @@ mod imp {
         {
             inner.staged = StagedState::Idle;
         }
+        let was_closing = inner.state.is_closing();
         let effects = inner.sync_previewed_state(active);
         if !effects.is_empty() {
             let win_id = &rune::Tracked::untracked(&app.window).id;
             let _ = inner.run_effects(win_id, effects);
             let _ = inner.drain_notifications(win_id);
+        }
+        if active.is_none() && inner.state.is_closing() {
+            if !was_closing {
+                inner.nudge_wake();
+            }
+            tx.wake_after(std::time::Duration::ZERO);
         }
         if inner.state.is_closed()
             && inner.host.as_ref().is_none_or(|h| !h.has_live_popups())
@@ -302,8 +328,10 @@ mod imp {
             inner.staged = StagedState::Idle;
             inner.deferred_parent = DeferredParentReaction::None;
             let effects = inner.dismiss_floating();
-            let win_id = &rune::Tracked::untracked(&app.window).id;
-            let _ = inner.run_effects(win_id, effects);
+            if !effects.is_empty() {
+                let win_id = &rune::Tracked::untracked(&app.window).id;
+                let _ = inner.run_effects(win_id, effects);
+            }
         }
         if let Some(host) = inner.host.as_mut() {
             host.handle_parent_focus_changed(focused);
@@ -317,7 +345,7 @@ mod imp {
     pub(crate) fn on_visibility(app: &mut App, shown: bool, tx: &mut Tx) {
         if !shown {
             app.clear_preview(tx);
-            sync_previewed(app, None, tx);
+            dismiss_now(app, tx);
         }
     }
 
@@ -433,11 +461,13 @@ mod imp {
             return;
         };
         let inner = &mut *guard;
-        if inner.flush_pending_release() || matches!(inner.staged, StagedState::Idle) {
+        if inner.flush_pending_release()
+            || (matches!(inner.staged, StagedState::Idle) && !inner.state.is_closing())
+        {
             return;
         }
         let win_id = &rune::Tracked::untracked(&app.window).id;
-        let out = inner.flush_staged(win_id);
+        let out = inner.flush_staged(win_id, false);
         let _ = inner.flush_pending_release();
         inner
             .deferred_parent
@@ -453,7 +483,7 @@ mod imp {
 
     pub(in super::super) fn poll(app: &mut App, now: f64, tx: &mut Tx) -> (bool, Option<String>) {
         if !wants_native_popup(app) {
-            sync_previewed(app, None, tx);
+            dismiss_now(app, tx);
             return (false, None);
         }
         let Some(slot) = app.kernel.slots.try_untracked(&TAB_PREVIEW_POPUP) else {
@@ -482,9 +512,13 @@ mod imp {
             DeferredParentReaction::RestTab { tab, redraw } => (redraw, Some(tab)),
         };
         let win_id = rune::Tracked::untracked(&app.window).id.clone();
-        let staged_out = inner.flush_staged(&win_id);
+        let defer_dismiss = tx.input_waiting();
+        let staged_out = inner.flush_staged(&win_id, defer_dismiss);
         let drained_out = inner.drain_notifications(&win_id);
         let _ = inner.flush_pending_release();
+        if defer_dismiss && inner.state.is_closing() {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
         redraw |= staged_out.redraw_parent || drained_out.redraw_parent;
         if let Some(tab) = drained_out.rest_tab.or(staged_out.rest_tab) {
             rest_tab = Some(tab);
@@ -502,10 +536,9 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{
-    PopupBridge, estimated_bytes, install, on_frame_drawn, on_visibility, on_window_focus,
-    trim_idle, wake_epoch,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use imp::{PopupBridge, install, on_frame_drawn, on_window_focus};
+pub(crate) use imp::{estimated_bytes, on_visibility, trim_idle, wake_epoch};
 pub(super) use imp::{
     TAB_PREVIEW_POPUP, bridge_of, dismiss_from_scroll, on_close, poll, setup_waker, stage_none,
     sync_previewed, try_stage_native,

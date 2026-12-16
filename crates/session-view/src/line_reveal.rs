@@ -9,9 +9,10 @@ use std::{cell::RefCell, collections::VecDeque};
 use rune::Tx;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod bytes;
 mod drip;
 mod snap;
-mod wake;
+pub(crate) mod wake;
 mod watch;
 
 use self::drip::{Drip, DripPhase};
@@ -56,6 +57,7 @@ enum Poll {
         version: Option<u64>,
         live: bool,
         instant: bool,
+        coalesce: bool,
         len: usize,
     },
 }
@@ -123,10 +125,10 @@ impl Hold {
         if drip.is_empty() {
             return None;
         }
-        drip.get(session)?.get(message)?.get(&part).map(|d| d.shown)
+        drip.get(session)?.get(message)?.get(&part).filter(|d| d.phase != DripPhase::AwaitingEnd).map(|d| d.shown)
     }
 
-    /// True while Adaptive Drip is still releasing buffered bytes for `message` in `session`, so
+    /// True while Adaptive Drip is releasing bytes or waiting for the last interrupted ink, so
     /// the turn's `Working` status waits until the final word lands before handing off to `Copy`.
     pub fn is_draining(&self, session: &str, message: &str) -> bool {
         let drip = self.drip.borrow();
@@ -134,12 +136,45 @@ impl Hold {
             return false;
         }
         drip.get(session).and_then(|s| s.get(message))
-            .is_some_and(|parts| parts.values().any(|d| d.shown < d.last_len))
+            .is_some_and(|parts| parts.values().any(Drip::draining))
+    }
+
+    pub(crate) fn has_draining(&self, session: &str) -> bool {
+        self.drip.borrow().get(session).is_some_and(|messages| {
+            messages.values().any(|parts| parts.values().any(Drip::draining))
+        })
     }
 
     /// True when no streaming text parts are currently tracked by Adaptive Drip.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.drip.borrow().is_empty()
+    }
+
+    /// App-clock deadline of an armed Adaptive Drip wake, or `None` when disarmed.
+    #[inline]
+    pub fn next_wake_due(&self) -> Option<f64> {
+        match self.wake.get() {
+            WakeState::Armed { due, .. } => Some(due),
+            WakeState::Disarmed => None,
+        }
+    }
+
+    /// Narrow per-session drip progress stamp (`0` in O(1) for every idle or inactive tab).
+    pub fn session_stamp(&self, session: &str) -> u64 {
+        let drip = self.drip.borrow();
+        let Some(msgs) = drip.get(session).filter(|m| !m.is_empty()) else {
+            return 0;
+        };
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut sum = 0u64;
+        for (msg, parts) in msgs {
+            for (&part, d) in parts {
+                let mut h = DefaultHasher::new();
+                (msg.as_str(), part, d.shown, d.draining()).hash(&mut h);
+                sum = sum.wrapping_add(h.finish());
+            }
+        }
+        sum.max(1)
     }
 }
 
@@ -165,15 +200,16 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     poll_outcome(s, now, tx).changed()
 }
 
-fn set_watching(slot: &mut Poll, sid: &str, version: Option<u64>, live: bool, instant: bool, len: usize) {
+fn set_watching(slot: &mut Poll, sid: &str, version: Option<u64>, live: bool, instant: bool, coalesce: bool, len: usize) {
     match slot {
-        Poll::Watching { session, version: v, live: l, instant: i, len: plen } if session == sid => {
+        Poll::Watching { session, version: v, live: l, instant: i, coalesce: c, len: plen } if session == sid => {
             *v = version;
             *l = live;
             *i = instant;
+            *c = coalesce;
             *plen = len;
         }
-        _ => *slot = Poll::Watching { session: sid.to_owned(), version, live, instant, len },
+        _ => *slot = Poll::Watching { session: sid.to_owned(), version, live, instant, coalesce, len },
     }
 }
 
