@@ -39,8 +39,7 @@ jobs:
           FORCE: ${{ inputs.force || 'false' }}
         run: |
           set -euo pipefail
-          git fetch --no-tags https://github.com/anomalyco/opencode-rune.git refs/heads/dev
-          upstream=$(git rev-parse FETCH_HEAD)
+          upstream=$(git ls-remote https://github.com/anomalyco/opencode.git refs/heads/dev | cut -f1)
           last=$(gh release view --json tagName --jq .tagName)
           if [[ "$upstream" == "$(cat .github/rune-upstream)" && "$FORCE" != true && "$(git rev-parse "$last^{commit}")" == "$GITHUB_SHA" ]]; then
             echo "Already built $GITHUB_SHA."
@@ -48,13 +47,14 @@ jobs:
             exit 0
           fi
           bash .github/sync-rune.sh "$upstream"
-          n=$(gh release view -R anomalyco/opencode-rune --json tagName --jq .tagName | sed -n 's/^v0\.0\.0-dev-\([0-9]*\)$/\1/p')
-          [ -n "$n" ] || n=0
+          # The app bundles the newest dev CLI, so it carries that build's number.
+          version=$(npm view @opencode/cli-darwin-arm64 dist-tags.dev)
+          [[ "$version" =~ ^0\.0\.0-dev-[1-9][0-9]*$ ]] || { echo "::error::unexpected dev version '$version'"; exit 1; }
           {
             echo "build=true"
             echo "upstream=$upstream"
-            echo "version=0.0.0-dev-$n"
-            echo "tag=custom-$n-${upstream:0:8}-$GITHUB_RUN_ID"
+            echo "version=$version"
+            echo "tag=custom-${version##*-}-${upstream:0:8}-$GITHUB_RUN_ID"
           } >> "$GITHUB_OUTPUT"
 
   build-macos:
@@ -68,14 +68,18 @@ jobs:
       OPENCODE_RUNE_BUILD_CHANNEL: dev
       OPENCODE_RUNE_PROFILE: release-thin
       OPENCODE_RUNE_CUSTOM_BUILD: "1"
+      # The app keeps the identity it was first installed with, and with it the user's data.
+      OPENCODE_RUNE_APP_NAME: OpenCode (Rune)
+      OPENCODE_RUNE_EXECUTABLE: opencode-desktop
+      OPENCODE_RUNE_BUNDLE_ID: anomaly.opencode-rune
+      OPENCODE_RUNE_URL_SCHEME: opencode-rune
+      OPENCODE_RUNE_SQUIRREL_BRIDGE: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Prepare the exact upstream revision
         run: |
-          git fetch --no-tags https://github.com/anomalyco/opencode-rune.git refs/heads/dev
-          git merge-base --is-ancestor "$UPSTREAM" FETCH_HEAD
           bash .github/sync-rune.sh "$UPSTREAM"
           if ! git diff --cached --quiet; then
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
@@ -114,7 +118,7 @@ jobs:
         run: |
           git push origin HEAD:custom
           SHA=$(git rev-parse HEAD)
-          printf 'Custom build of anomalyco/opencode-rune with the changes on the `custom` branch.\n\nversion: %s\nupstream: %s\n' "$OPENCODE_RUNE_VERSION" "$UPSTREAM" > "$RUNNER_TEMP/notes.md"
+          printf 'Custom build of packages/desktop in anomalyco/opencode with the changes on the `custom` branch.\n\nversion: %s\nupstream: %s\n' "$OPENCODE_RUNE_VERSION" "$UPSTREAM" > "$RUNNER_TEMP/notes.md"
           gh release create "$TAG" --target "$SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --latest \
             "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip" "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip.sha256"
           # Keep the 5 newest releases.
