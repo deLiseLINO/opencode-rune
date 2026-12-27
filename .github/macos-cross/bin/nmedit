@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""nmedit -s KEEP OBJECT: makes every external symbol of a 64-bit Mach-O object that KEEP does not list local."""
+import struct, sys
+
+LC_SYMTAB = 2
+N_EXT, N_TYPE, N_UNDF = 0x01, 0x0E, 0x00
+
+_, option, keep, path = sys.argv
+if option != "-s":
+    sys.exit(f"nmedit: unsupported option {option}")
+with open(keep) as file:
+    keep = {line.strip() for line in file}
+with open(path, "rb") as file:
+    data = bytearray(file.read())
+if struct.unpack_from("<I", data)[0] != 0xFEEDFACF:
+    sys.exit(f"nmedit: {path} is not a 64-bit Mach-O")
+at = 32
+for _ in range(struct.unpack_from("<I", data, 16)[0]):
+    command, size = struct.unpack_from("<2I", data, at)
+    if command == LC_SYMTAB:
+        symbols, count, strings = struct.unpack_from("<3I", data, at + 8)
+        for entry in range(symbols, symbols + 16 * count, 16):
+            name, kind = struct.unpack_from("<IB", data, entry)
+            name = data[strings + name : data.index(0, strings + name)].decode()
+            if kind & N_EXT and kind & N_TYPE != N_UNDF and name not in keep:
+                data[entry + 4] = kind & ~N_EXT
+    at += size
+with open(path, "wb") as file:
+    file.write(data)

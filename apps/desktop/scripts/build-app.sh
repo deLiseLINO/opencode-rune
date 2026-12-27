@@ -558,7 +558,7 @@ if [ "${OPENCODE_RUNE_KEEP_SYMBOLS:-0}" != "1" ]; then
     echo "opencode-desktop.dSYM does not carry the exe's UUID" >&2
     exit 1
   }
-  /usr/bin/ditto -c -k --keepParent "$OUT/opencode-desktop.dSYM" "$SYMBOLS/opencode-desktop.dSYM.zip"
+  ditto -c -k --keepParent "$OUT/opencode-desktop.dSYM" "$SYMBOLS/opencode-desktop.dSYM.zip"
   rm -rf "$OUT/opencode-desktop.dSYM"
   strip "$APP_EXE" 2>&1 | grep -v 'will invalidate the code signature' >&2 || true
   [ "$(stat -f %z "$APP_EXE")" -lt "$(stat -f %z "$BIN")" ] || {

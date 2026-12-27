@@ -1,0 +1,4 @@
+#!/bin/sh
+# BSD's `stat -f %z FILE`.
+[ "$1 $2" != "-f %z" ] || exec /usr/bin/stat -c %s "$3"
+exec /usr/bin/stat "$@"

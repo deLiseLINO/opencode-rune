@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Zig, and after ghostty's library the step its build.zig skips on Linux: without it the whole app would take
+# memcpy, memset and libm from Zig's runtime instead of Apple's faster ones.
+set -euo pipefail
+"$MACOS_CROSS_ZIG" "$@"
+case " $* " in *" -Demit-lib-vt=true "*" -Dtarget=aarch64-macos "*) ;; *) exit 0 ;; esac
+while [ "$1" != --prefix ]; do shift; done
+library=$2/lib/libghostty-vt.a
+sh src/build/libsystem_override.sh "$library" "$library.new"
+mv "$library.new" "$library"

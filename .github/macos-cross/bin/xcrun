@@ -1,0 +1,7 @@
+#!/bin/sh
+# The tools ghostty's libsystem_override.sh takes from Xcode. There is no SDK and no actool here.
+case "$1" in
+  ar | nm | nmedit | ranlib) exec "$@" ;;
+esac
+echo "xcrun: $1 is not available on Linux" >&2
+exit 1

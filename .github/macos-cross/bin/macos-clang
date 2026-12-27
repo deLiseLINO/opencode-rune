@@ -1,0 +1,2 @@
+#!/bin/sh
+exec clang --target=arm64-apple-macos13.0 -isysroot "$SDKROOT" "$@"

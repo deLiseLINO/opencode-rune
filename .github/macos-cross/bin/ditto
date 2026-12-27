@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# ditto -c -k --keepParent: a zip that keeps symlinks and permissions.
+set -euo pipefail
+case "$*" in "-c -k "*"--keepParent "*) ;; *) echo "ditto: unsupported arguments: $*" >&2; exit 2 ;; esac
+source=${*: -2:1}
+target=$(realpath -m "${!#}")
+rm -f "$target"
+cd "$(dirname "$source")"
+exec zip -qry -X "$target" "$(basename "$source")"

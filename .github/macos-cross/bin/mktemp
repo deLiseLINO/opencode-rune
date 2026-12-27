@@ -1,0 +1,7 @@
+#!/bin/sh
+# BSD's `mktemp -t PREFIX`, which GNU's refuses without X's.
+case "$1 $2" in
+  *XXX*) ;;
+  "-t "*) exec /usr/bin/mktemp -t "$2.XXXXXXXX" ;;
+esac
+exec /usr/bin/mktemp "$@"

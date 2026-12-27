@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# The C compiler driver: links for macOS with the lld that comes with rustc, and leaves the host's own links alone.
+set -euo pipefail
+case " $* " in
+  *" -arch arm64 "*) ;;
+  *) exec /usr/bin/cc "$@" ;;
+esac
+args=()
+previous=
+output=a.out
+for arg in "$@"; do
+  case "$previous" in
+    -o) output=$arg ;;
+    -framework)
+      # A framework symbols.txt does not have yet: linked by its usual path, its names are found at launch.
+      folder=$SDKROOT/System/Library/Frameworks/$arg.framework
+      if [ ! -d "$folder" ]; then
+        echo "macos-cross: $arg.framework is not in symbols.txt" >&2
+        mkdir -p "$folder"
+        printf -- '--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: "%s"\nexports: []\n...\n' \
+          "/System/Library/Frameworks/$arg.framework/Versions/A/$arg" > "$folder/$arg.tbd"
+      fi
+      ;;
+  esac
+  previous=$arg
+  # Apple's name for folding identical functions; lld's keeps apart those whose address is taken.
+  [ "$arg" != -Wl,-deduplicate ] || arg=-Wl,--icf=safe
+  args+=("$arg")
+done
+macos-clang -fuse-ld=lld --ld-path="$MACOS_CROSS/bin/ld64.lld" -Wl,--error-limit=0 -Wl,-undefined,dynamic_lookup "${args[@]}"
+unlisted=$(nm -m "$output" | sed -n 's/.* external \(.*\) (dynamically looked up)$/\1/p')
+[ -z "$unlisted" ] || echo "macos-cross: not in symbols.txt, found at launch:" $unlisted >&2

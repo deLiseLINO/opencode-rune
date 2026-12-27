@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# codesign's ad-hoc signature and check, by rcodesign.
+set -euo pipefail
+path=${!#}
+case "$*" in
+  "--force --sign - $path") exec rcodesign sign --shallow "$path" ;;
+  "--verify --deep --strict $path") exec python3 "$(dirname "$0")/verify-seal.py" "$path" ;;
+esac
+echo "codesign: unsupported arguments: $*" >&2
+exit 2

@@ -1,0 +1,3 @@
+#!/bin/sh
+# llvm-lipo ends the list of architectures with a space.
+"$MACOS_CROSS_LLVM/llvm-lipo" "$@" | sed 's/ *$//'

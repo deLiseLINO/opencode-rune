@@ -1,6 +1,7 @@
 name: Custom macOS build
 
-# Sync upstream changes, then build the macOS app. Manual runs on feature branches only upload a preview.
+# Sync upstream changes, then build the macOS app on Linux (.github/macos-cross) and publish it. A Mac starts the
+# published app afterwards, whenever a runner is free. Manual runs on feature branches only upload a preview.
 
 on:
   schedule:
@@ -14,10 +15,6 @@ on:
 
 permissions:
   contents: write
-
-concurrency:
-  group: custom-build
-  cancel-in-progress: false
 
 jobs:
   plan:
@@ -60,8 +57,11 @@ jobs:
   build-macos:
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 240
+    concurrency:
+      group: custom-build
+      cancel-in-progress: false
     env:
       OPENCODE_RUNE_VERSION: ${{ needs.plan.outputs.version }}
       UPSTREAM: ${{ needs.plan.outputs.upstream }}
@@ -86,25 +86,33 @@ jobs:
               commit -m "chore(desktop): sync Rune at ${UPSTREAM:0:10}"
           fi
       - name: Rust toolchain
-        run: rustup toolchain install
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-arm64-release-thin
+          key: macos-arm64-release-thin-from-linux
           cache-on-failure: true
       - uses: actions/cache@v4
         with:
-          path: ~/.cache/seer/ghostty-vt
-          key: ghostty-vt-macos-arm64-${{ hashFiles('crates/terminal/build.rs', 'crates/terminal/build_support.rs') }}
+          path: |
+            ~/.cache/seer/ghostty-vt
+            ~/.cache/macos-cross
+          key: ghostty-vt-macos-arm64-from-linux-${{ hashFiles('crates/terminal/build.rs', 'crates/terminal/build_support.rs', '.github/macos-cross/**') }}
+      - name: macOS toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends "llvm-$(clang -dumpversion | cut -d. -f1)" zip
+          .github/macos-cross/toolchain.sh ~/.cache/macos-cross
       - name: Build OpenCode (Rune).app
         run: |
+          . ~/.cache/macos-cross/env
           apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
           mkdir -p "$RUNNER_TEMP/app" "$RUNNER_TEMP/out"
           apps/desktop/scripts/build-app.sh "$RUNNER_TEMP/app"
-          OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$RUNNER_TEMP/app/OpenCode (Rune).app"
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/app/OpenCode (Rune).app" "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip"
-          shasum -a 256 "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip" | cut -d' ' -f1 > "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip.sha256"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/app/OpenCode (Rune).app" "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip"
+          sha256sum "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip" | cut -d' ' -f1 > "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip.sha256"
       - uses: actions/upload-artifact@v4
-        if: github.ref != 'refs/heads/custom'
         with:
           name: OpenCode-Rune-macos-arm64
           path: ${{ runner.temp }}/out/*
@@ -123,3 +131,30 @@ jobs:
             "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip" "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip.sha256"
           # Keep the 5 newest releases.
           gh release list --limit 100 --json tagName --jq '.[5:][].tagName' | while read -r t; do gh release delete "$t" --cleanup-tag --yes; done
+
+  # Publishing does not wait for this: a macOS runner may stay queued for hours.
+  smoke-macos:
+    needs: [plan, build-macos]
+    runs-on: macos-26
+    timeout-minutes: 30
+    concurrency:
+      group: custom-smoke
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: OpenCode-Rune-macos-arm64
+          path: ${{ runner.temp }}/out
+      - name: Start the app
+        id: smoke
+        run: |
+          /usr/bin/ditto -x -k "$RUNNER_TEMP/out/OpenCode-Rune-macos-arm64.zip" "$RUNNER_TEMP/app"
+          codesign --verify --deep --strict --verbose "$RUNNER_TEMP/app/OpenCode (Rune).app"
+          OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$RUNNER_TEMP/app/OpenCode (Rune).app"
+      - name: Withdraw a release that does not start
+        if: failure() && steps.smoke.outcome == 'failure' && github.ref == 'refs/heads/custom'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: gh release edit "$TAG" --prerelease --latest=false
