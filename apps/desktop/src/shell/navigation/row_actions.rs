@@ -331,6 +331,13 @@ pub(super) fn open_session_menu(
     if !archived {
         menu = menu.submenu("hide", t!("rune.navigation.rowAction.hide"), hide_menu(t!("rune.navigation.rowAction.hide"), false));
     }
+    if s.settings.new_navigation.inbox() {
+        menu = match archive_action {
+            ArchiveAction::Archive => menu.item(Item::new("archive", t!("common.archive"))),
+            ArchiveAction::Unarchive => menu.item(Item::new("unarchive", t!("sidebar.inbox.unarchive"))),
+            ArchiveAction::None | ArchiveAction::ShowAgain => menu,
+        };
+    }
     menu = menu.item(Item::new("delete", format!("{}\u{2026}", t!("common.delete"))).danger(true));
     let (srv, sid, suid) = (server.clone(), id.to_owned(), uid.to_owned());
     s.kernel.slots.get_mut(&crate::session_menu::MENUS).on = Some(target.clone());
@@ -356,6 +363,13 @@ pub(super) fn open_session_menu(
                 !muted,
             ),
             "unhide" => super::hide::unhide(s, &srv, &sid),
+            "archive" => {
+                super::archive::select_next_if_current(s, &suid, tx);
+                crate::servers::runtime::with_server(s, &srv, |s| s.archive_session(&sid, tx));
+            }
+            "unarchive" => {
+                crate::servers::runtime::with_server(s, &srv, |s| s.unarchive_session(&sid));
+            }
             hide if apply_hide(s, &srv, &sid, activity, hide, tx) => {}
             section if section.starts_with("sec:") && crate::view::sidebar::sections::run_session_menu(s, &suid, section, tx) => {}
             "delete" => s.ask_delete_on(&srv, &sid),

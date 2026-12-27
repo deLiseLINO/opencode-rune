@@ -105,7 +105,14 @@ fn global_entries() -> [GlobalEntry; 4] {
         GlobalEntry {
             key: "sidebar.inbox",
             changed: |p, v| p.restore != v.restore,
-            build: |h| h.restore().inbox.to_json(),
+            // The row keeps the Inbox layout's own keys (`serverCutoffs`) beside ours.
+            build: |h| {
+                let mut row = h.storage_json(GLOBAL, "sidebar.inbox").filter(Value::is_object).unwrap_or_else(|| json!({}));
+                if let (Some(row), Value::Object(ours)) = (row.as_object_mut(), h.restore().inbox.to_json()) {
+                    row.extend(ours);
+                }
+                row
+            },
         },
         GlobalEntry {
             key: "sidebar.organize",

@@ -138,7 +138,8 @@ fn build_menu(s: &App) -> Menu {
 
     sort_menu(s)
         .submenu_value("navv:groupBy", t!("navigation.setting.groupBy.title"), eff_group.label(), group_by)
-        .submenu("navv:row", t!("rune.navigation.view.row"), row_menu(s))
+        // The Inbox layout's cards have one design.
+        .submenu_enabled("navv:row", t!("rune.navigation.view.row"), !nav.inbox(), row_menu(s))
         .submenu("navv:actions", t!("rune.navigation.view.actions"), actions_menu(s, false))
 }
 

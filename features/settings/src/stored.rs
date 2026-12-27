@@ -184,7 +184,8 @@ fn legacy_navigation(v3: &Value) -> Option<Value> {
                 "mode": "sessions",
                 "groupBy": "status",
                 "rowDetails": "detailed",
-                "rowActions": ["archive"],
+                // Inbox cards had no buttons under the pointer.
+                "rowActions": [],
             })),
             _ if organize == Some("recent") => Some(json!({
                 "mode": "sessions",

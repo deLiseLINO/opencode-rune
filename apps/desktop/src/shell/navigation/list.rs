@@ -4,6 +4,7 @@
 
 pub(crate) mod group_drag;
 mod section;
+mod tray;
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -15,13 +16,14 @@ use opencode_ui::palette::Pal;
 use rune::{Color, El, Key, KeyEvent, Mods, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
-use super::row::{Design, LINE_GAP, ROW_GAP, Shown, TWO_LINE_H, render_row, render_section_rows};
+use super::row::{Design, ROW_GAP, Shown, TWO_LINE_H, render_row};
 use super::view_model::{HiddenMark, ListView, NavLine, Row, Section, SectionHeading, SectionKind};
 use super::DeferredFocus;
 use crate::view::{UI, UI_MED, UI_SMALL};
-use crate::view::sidebar::{GAP_ROOM, INSET_END, INSET_START, section_head};
+use crate::view::sidebar::section_head;
 use crate::{App, Route};
 use section::render_section_header;
+pub(crate) use tray::Tray;
 
 pub const SCROLL_KEY: &str = "nav-sessions-scroll";
 const SHELF_SCROLL_KEY: &str = "nav-running-shelf-scroll";
@@ -278,21 +280,26 @@ pub fn view(s: &App, p: &Pal) -> El {
         home_active,
         auto_active,
         search_label,
+        settings.inbox(),
     );
     let actions = rune::memo("nav-sessions-actions", actions_ver, || {
         let new_btn = action_btn(p, "nav-new", &ic::EDIT, t!("command.session.new"), false);
         let home = action_btn(p, "nav-home", &crate::view::sidebar::pinned_area::SESSIONS_STACK, t!("home.title"), home_active);
         let search = action_btn(p, "nav-search", &ic::MAGNIFYING_GLASS, search_label, false);
         let automations = action_btn(p, "nav-automations", &crate::automations::CLOCK, t!("automations.title"), auto_active);
+        let new_btn = new_btn.on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx));
+        // The Inbox layout ends with New session, next to the list.
+        let (first, last) = if settings.inbox() { (None, Some(new_btn)) } else { (Some(new_btn), None) };
         col()
             .w_full()
             .gap(3.0)
-            .child(new_btn.on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx)))
+            .children(first)
             .child(home.on_press(|s: &mut App, tx: &mut Tx| {
                 s.toggle_home(tx);
             }))
             .child(search.on_press(App::open_session_search))
             .child(automations.on_press(|s: &mut App, tx: &mut Tx| crate::automations::toggle(s, tx)))
+            .children(last)
     });
 
     let shelf_idx = settings.running_tray().then_some(list_view.shelf_idx).flatten();
@@ -572,30 +579,7 @@ pub fn view(s: &App, p: &Pal) -> El {
     let viewport = col().grow(1.0).shrink().min_h(0.0).ml(-GUTTER);
     let scroller = opencode_ui::scroller::scroller(SCROLL_KEY).hidden(viewport, col().key(GUTTER_KEY).w_full().pl(GUTTER).child(body));
 
-    let shelf = shelf_idx.map(|idx| {
-        let sec = &list_view.sections[idx];
-        let mut tray = col()
-            .key("nav-running-shelf")
-            // The aside's whole width, which reaches GAP_ROOM past the sidebar before its clip; a
-            // full-width column would only shift left with the start margin.
-            .w(crate::view::sidebar::effective_w(s) + GAP_ROOM)
-            .shrink()
-            .min_h(0.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-            // Bleed past the sidebar's insets so the border and hover span its full width.
-            .ml(-INSET_START)
-            .mb(-10.0)
-            .pb(10.0)
-            .child(render_section_header(s, p, sec, false));
-        if !sec.rows.is_empty() {
-            let rows = render_section_rows(s, p, sec, input.selected.as_deref(), shown, &input.servers, &settings.row_actions);
-            tray = tray.child(opencode_ui::scroller::scroller(SHELF_SCROLL_KEY).hidden(
-                col().w_full().shrink().min_h(0.0).pl(INSET_START).pr(INSET_END + GAP_ROOM),
-                rows,
-            ));
-        }
-        tray
-    });
+    let shelf = shelf_idx.map(|idx| tray::view(s, p, &list_view.sections[idx], input.selected.as_deref(), shown, &input.servers));
 
     let panes = col()
         .key("nav-sessions-panes")
@@ -608,6 +592,7 @@ pub fn view(s: &App, p: &Pal) -> El {
         .shrink()
         .min_h(0.0)
         .on_key(handle_panes_key)
+        .on_layout_tx(tray::note_height)
         .child(scroller)
         .children(shelf);
 
@@ -656,7 +641,7 @@ fn row_height(r: &Row, design: Design) -> f32 {
         Row::Draft(_) => 28.0,
         Row::Session(sr) => {
             let base = if sr.hidden_until_reply {
-                if design.two_line() { TWO_LINE_H + LINE_GAP + 16.0 } else { TWO_LINE_H }
+                if design.two_line() { design.height() + design.line_gap() + 16.0 } else { TWO_LINE_H }
             } else {
                 design.height()
             };

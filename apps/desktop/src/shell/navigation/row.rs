@@ -7,7 +7,7 @@ use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
 use opencode_ui::tab::TabExt;
 use opencode_ui::virtual_key::{format_u64, with_prefixed_key, with_stack_key_parts};
-use rune::{Color, El, GrowthSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, GrowthSpec, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
 use super::row_actions::{ArchiveAction, ROW_END_PAD, STATUS_OVERHANG, actions_clear, inline_actions, open_session_menu, visible_action_count};
@@ -18,6 +18,7 @@ use crate::view::sidebar::row_motion::{self, GLIDE};
 use crate::view::sidebar::section_head::{self, FADE, fade};
 use crate::view::UI_MED;
 
+mod card;
 pub(crate) mod design;
 mod items;
 mod nesting;
@@ -260,6 +261,7 @@ fn render_session_row(
     let info = &sr.session;
     let design = Design::of(shown, under_project, under_server);
     let nesting = nesting_of(design, under_project);
+    let card = design.card();
     // Subagents nest under their parent's tile instead of repeating it.
     let tile = design.tile() && !under_project && sr.depth == 0;
     let stacked = design.two_line() || sr.hidden_until_reply;
@@ -302,7 +304,7 @@ fn render_session_row(
             (sr.status, sr.depth, sr.subagents, sr.pinned, selected, sr.archived, sr.hidden_until_reply, ArchiveAction::for_row(sr)),
             (drag_offset.to_bits(), drag_lifted),
             (pos, size, under_project, under_server, marked, muted, has_draft, multi_selected, heard),
-            (design, actions, server_label.as_deref(), age),
+            (design, actions, server_label.as_deref(), age, card.then(|| (info.run_since, info.worktree.as_deref(), info.branch.as_deref()))),
         )
             .hash(&mut h);
         h.finish()
@@ -344,7 +346,8 @@ fn render_session_row(
             let slot_w = slot_age.map_or(16.0, |a| slot_age_width(a).max(16.0));
             // An empty status column takes no room, so an idle title fades out at the row's end
             // instead of a blank column's width before it, as pinned rows do (`row/pinned.rs`).
-            let status_empty = slot_age.is_none() && mark.is_none() && !has_draft;
+            // A card's status is on its second line, so its title has the first to itself.
+            let status_empty = card || (slot_age.is_none() && mark.is_none() && !has_draft);
             let trail = if status_empty { 0.0 } else { slot_w + 6.0 + if draft_beside { 22.0 } else { 0.0 } };
             let always_show_actions = act_count > 0 && (marked || hover_none);
             let hover_actions = act_count > 0 && !always_show_actions;
@@ -360,16 +363,18 @@ fn render_session_row(
             let inline = inline_actions(p, sr, actions, always_show_actions, 16.0);
             let highlighted = selected || multi_selected;
             // Active rows use text ink; inactive rows stay calm muted ink.
-            let title_color = if sr.archived { p.faint } else { section_head::row_ink(p, highlighted) };
+            let title_color = if card { p.text } else if sr.archived { p.faint } else { section_head::row_ink(p, highlighted) };
             let meta = if highlighted { p.muted } else { p.faint };
-            let title_font = section_head::row_font(p, highlighted);
+            let title_font = if card { card::TITLE } else { section_head::row_font(p, highlighted) };
             let lane = |hovered: bool| {
                 let label = text(title.clone()).font(title_font).color(title_color);
                 let label = if !highlighted && !sr.archived { label.group_color(p.text) } else { label };
                 let label = label.grow(1.0).shrink().min_w(0.0).dir(rune::Direction::Auto);
                 // Under the actions the title keeps its full-width layout and fades out at the lane's
                 // end before them, as side tabs' rows do (`sections/row.rs`).
-                let title_el = if hovered {
+                let title_el = if card && !hovered {
+                    label.truncate()
+                } else if hovered {
                     row().key("title").grow(1.0).shrink().min_w(0.0).h_full().center_y()
                         .clip_fade_x_linear(0.0, FADE).child(label.truncate_fade_width(0.0).mr(-end_clear))
                 } else {
@@ -423,11 +428,21 @@ fn render_session_row(
                     }
                 }))
                 .children(inline);
-            let line2 = design.second_line(p, &info.project_name, server_label.as_deref(), age_label.as_deref(), meta);
+            let line2 = if card {
+                let mark = match sr.status {
+                    Status::Idle if muted => Some(crate::view::sidebar::pins::muted_mark(p)),
+                    st => status_mark(p, st),
+                };
+                let mark = mark.or_else(|| has_draft.then(|| crate::view::sidebar::pins::draft_mark(p)));
+                Some(card::second_line(s, p, sr, mark, age_label.as_deref()))
+            } else {
+                design.second_line(p, &info.project_name, server_label.as_deref(), age_label.as_deref(), meta)
+            };
             let hidden = sr.hidden_until_reply.then(|| fade(text(t!("navigation.archived.hidden")).font(SUB_META).color(p.faint), SUB_META));
             let stack = col().grow(1.0).shrink().min_w(0.0).gap(design.line_gap()).child(line1).children(line2).children(hidden);
             let leading = tile.then(|| {
-                el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, project_ref.as_deref(), &info.project_name))
+                let tile = el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, project_ref.as_deref(), &info.project_name));
+                if card { card::leading(p, tile, server_label.as_deref()) } else { tile }
             });
 
             let sel_press = format!("nav:{}", sr.session.key);
@@ -443,11 +458,13 @@ fn render_session_row(
                 .min_h(h)
                 .pl(row_start(nesting, sr.depth))
                 .pr(end_pad)
-                .pt(if stacked { 6.0 } else { 0.0 })
-                .pb(if stacked { design.pad_bottom() } else { 0.0 })
+                .pt(if stacked { design.pad_y() } else { 0.0 })
+                .pb(if stacked { design.pad_y() } else { 0.0 })
                 .gap(design.gap());
             // Two-line rows hang their tile, time and status from the first line.
             let row_el = if stacked { row_el.items_start() } else { row_el.center_y() };
+            // An archived card is dimmed until it's the open one.
+            let row_el = if card && info.archived && sr.archived && !highlighted { row_el.opacity(0.5) } else { row_el };
             let row_el = row_el
                 .radius(6.0)
                 .focus_inset(p)

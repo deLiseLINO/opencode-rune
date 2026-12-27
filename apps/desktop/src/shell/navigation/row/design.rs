@@ -22,11 +22,14 @@ pub(crate) struct Shown {
     pub(crate) time: bool,
     pub(crate) project: bool,
     pub(crate) server: bool,
+    /// The Inbox layout's cards, which show everything whatever the menu says.
+    pub(crate) card: bool,
 }
 
 impl Shown {
     pub(crate) fn of(nav: &NavigationSettings, servers: usize) -> Self {
-        Self { time: nav.show_time, project: nav.show_project, server: nav.show_server && servers > 1 }
+        let card = nav.inbox();
+        Self { time: nav.show_time, project: nav.show_project, server: (nav.show_server || card) && servers > 1, card }
     }
 }
 
@@ -48,11 +51,17 @@ pub(crate) enum Design {
     ProjectServer,
     /// Title, status; "server / project" below, the age at its end.
     All,
+    /// The Inbox layout's card (`row/card.rs`): project tile and title; the project, its marks,
+    /// the status and the age below.
+    Card { server: bool },
 }
 
 impl Design {
     /// A section headed by a project or a server leaves that item off its rows.
     pub(crate) fn of(shown: Shown, under_project: bool, under_server: bool) -> Self {
+        if shown.card {
+            return Self::Card { server: shown.server };
+        }
         match (shown.time, shown.project && !under_project, shown.server && !under_server) {
             (false, false, false) => Self::Plain,
             (true, false, false) => Self::Time,
@@ -77,7 +86,11 @@ impl Design {
     }
 
     pub(crate) fn height(self) -> f32 {
-        if self.two_line() { TWO_LINE_H } else { 28.0 }
+        match self {
+            Self::Card { .. } => super::card::H,
+            _ if self.two_line() => TWO_LINE_H,
+            _ => 28.0,
+        }
     }
 
     /// Whether the project's 16 pt tile leads the row: whenever its name isn't shown.
@@ -86,7 +99,7 @@ impl Design {
     }
 
     pub(crate) fn shows_time(self) -> bool {
-        matches!(self, Self::Time | Self::TimeProject | Self::TimeServer | Self::All)
+        matches!(self, Self::Time | Self::TimeProject | Self::TimeServer | Self::All | Self::Card { .. })
     }
 
     pub(crate) fn shows_project(self) -> bool {
@@ -94,15 +107,19 @@ impl Design {
     }
 
     pub(crate) fn shows_server(self) -> bool {
-        matches!(self, Self::Server | Self::TimeServer | Self::ProjectServer | Self::All)
+        matches!(self, Self::Server | Self::TimeServer | Self::ProjectServer | Self::All | Self::Card { server: true })
     }
 
-    pub(super) fn line_gap(self) -> f32 {
-        LINE_GAP
+    pub(crate) fn line_gap(self) -> f32 {
+        if self.card() { super::card::LINE_GAP } else { LINE_GAP }
     }
 
-    pub(super) fn pad_bottom(self) -> f32 {
-        6.0
+    pub(super) fn pad_y(self) -> f32 {
+        if self.card() { super::card::PAD_Y } else { 6.0 }
+    }
+
+    pub(super) fn card(self) -> bool {
+        matches!(self, Self::Card { .. })
     }
 
     pub(super) fn gap(self) -> f32 {

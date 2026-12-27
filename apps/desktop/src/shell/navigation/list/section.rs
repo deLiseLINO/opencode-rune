@@ -17,8 +17,10 @@ use crate::App;
 use crate::view::sidebar::project_head;
 use crate::view::sidebar::section_head;
 
-fn section_title(heading: &SectionHeading) -> String {
+fn section_title(heading: &SectionHeading, inbox: bool) -> String {
     match heading {
+        SectionHeading::Status(StatusBucket::NeedsYou) if inbox => t!("sidebar.inbox.section.needsAttention").to_owned(),
+        SectionHeading::Running if inbox => t!("sidebar.inbox.section.working").to_owned(),
         SectionHeading::Status(StatusBucket::NeedsYou) => t!("navigation.status.unread").to_owned(),
         SectionHeading::Status(StatusBucket::Running) => t!("navigation.section.running").to_owned(),
         SectionHeading::Status(StatusBucket::Idle) => t!("navigation.section.recent").to_owned(),
@@ -27,6 +29,7 @@ fn section_title(heading: &SectionHeading) -> String {
         SectionHeading::Project { name, .. } | SectionHeading::Server { name } | SectionHeading::User { name, .. } => name.clone(),
         SectionHeading::Running => t!("navigation.section.running").to_owned(),
         SectionHeading::Hidden => t!("rune.navigation.section.hidden").to_owned(),
+        SectionHeading::Archived => t!("sidebar.inbox.section.archived").to_owned(),
     }
 }
 
@@ -60,6 +63,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
         let _ = &*s.appearance_state.icons;
         (rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons))
     });
+    let inbox = s.settings.new_navigation.inbox();
     let has_marks = !sec.unread.is_empty();
     // Recent can be cleared out in one go: each session comes back on its next reply.
     let hide_all = matches!(heading, SectionHeading::Status(StatusBucket::Idle)) && !(sec.unread.is_empty() && sec.read.is_empty());
@@ -87,7 +91,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
             (sec.id.as_str(), sec.collapsible, sec.collapsed, sec.running, sec.hidden_mark.map(|m| m as u8)),
             (sec.hidden_sessions.len(), sec.rows.len()),
             menu_server.map(ServerKey::as_str),
-            s.settings.new_navigation.show_count,
+            (s.settings.new_navigation.show_count, inbox),
             session_view::style::hover_none(),
             (options, options && s.popup.open_at(super::super::customize::ANCHOR)),
         )
@@ -111,6 +115,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
             SectionHeading::User { id, name } => (4u8, id.as_str(), name.as_str()).hash(&mut h),
             SectionHeading::Running => 5u8.hash(&mut h),
             SectionHeading::Hidden => 6u8.hash(&mut h),
+            SectionHeading::Archived => 8u8.hash(&mut h),
             SectionHeading::Date(d) => (7u8, d.id()).hash(&mut h),
         }
         sec.unread.len().hash(&mut h);
@@ -124,7 +129,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
         h.finish()
     };
     with_prefixed_key("nav-sec-hdr-", &sec.id, |hdr_key| rune::memo(hdr_key, hdr_ver, || {
-        let title = section_title(heading);
+        let title = section_title(heading, inbox);
         let parked = parked_proj.and_then(|(srv, pid)| s.checkout.parked_project(srv, pid));
         let proj = parked.as_ref().or(active_proj);
         let owner = match (heading, proj, menu_server) {
@@ -148,7 +153,8 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
         let label = title;
         let has_leading = leading.is_some();
         let running_group = tray || matches!(heading, SectionHeading::Status(StatusBucket::Running));
-        let title_el = section_head::heading(label.clone(), section_head::heading_ink(p), (sec.collapsible && !tray).then_some(p.muted), has_leading);
+        let ink = if inbox { p.muted } else { section_head::heading_ink(p) };
+        let title_el = section_head::heading(label.clone(), ink, sec.collapsible.then_some(if inbox { p.text } else { p.muted }), has_leading);
         // Collapsed sections show their count badge after their name, and their rolled-up status
         // in the end slot, matching Manual's headers (`sections::header`).
         // Collapsed, Group by Status's Running keeps its name with only a spinner on the right.
@@ -221,7 +227,10 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
                 });
             }
             hdr = if tray {
-                hdr.child(title_el).child(section_head::count_badge(p, sec.hidden_sessions.len() + sec.rows.len())).child(spacer())
+                let chevron = icon(&ic::FILL_TRIANGLE_DOWN, 14.0).key("chevron").color(p.muted).group_color(p.text)
+                    .icon_rotation(if sec.collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 }).mirror_in_rtl().motion(rune::Spring::new(0.15, 0.0));
+                let count = text((sec.hidden_sessions.len() + sec.rows.len()).to_string()).key("count").font(section_head::LABEL).color(p.faint);
+                hdr.child(title_el).child(chevron).child(count).child(spacer())
             } else {
                 hdr.children(leading).child(title_el).children(collapsed_count).child(spacer())
             };

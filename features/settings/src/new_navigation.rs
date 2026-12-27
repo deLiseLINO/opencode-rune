@@ -170,7 +170,14 @@ impl NavigationSettings {
     /// Running sessions move to the tray pinned to the bottom of the sidebar. Off: under Group by
     /// Status, Running is an ordinary section between Unread and Recent.
     pub fn running_tray(&self) -> bool {
-        self.running_at_bottom
+        self.running_at_bottom || self.inbox()
+    }
+
+    /// The Inbox layout this build keeps: Needs attention, Recent and Archived as two-line cards,
+    /// with Working in a tray below them. Upstream's settings migration writes exactly this
+    /// combination for people who used Inbox (`stored::legacy_navigation`).
+    pub fn inbox(&self) -> bool {
+        self.recent_list() && self.group_by == GroupBy::Status && self.row_details == RowDetails::Detailed
     }
 
     /// Time needs the multi-line layout; Project and Server alone fit the compact row's second

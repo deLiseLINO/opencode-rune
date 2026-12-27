@@ -151,6 +151,7 @@ pub struct NavState {
     pub(crate) session_cache: std::cell::RefCell<source::SessionCache>,
     pub(crate) deferred_focus: std::cell::RefCell<DeferredFocus>,
     pub(crate) placed: Placed,
+    pub(crate) tray: list::Tray,
     view_cache: std::cell::RefCell<Option<NavCached>>,
     /// The list and route the last frame ended on (`list::settle_moves`).
     settled: std::cell::RefCell<Option<(Rc<view_model::ListView>, crate::Route)>>,
@@ -299,10 +300,9 @@ fn section_rc_bytes(sec: &Rc<model::Section>, seen_bytes: &mut HashSet<usize>) -
                 .saturating_add(shelf.as_ref().map_or(0, |l| source::rc_str_bytes(&l.first_uid, seen_bytes))),
             model::SectionHeading::Server { name } => name.capacity(),
             model::SectionHeading::User { id, name } => id.capacity().saturating_add(name.capacity()),
-            model::SectionHeading::Status(_)
-            | model::SectionHeading::Date(_)
+            model::SectionHeading::Status(_) | model::SectionHeading::Date(_)
             | model::SectionHeading::Running
-            | model::SectionHeading::Hidden => 0,
+            | model::SectionHeading::Hidden | model::SectionHeading::Archived => 0,
         });
     }
     for row in &sec.rows {

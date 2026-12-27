@@ -64,6 +64,35 @@ fn sidebar_rows(s: &mut App, time: bool, project: bool, server: bool) {
     (nav.show_time, nav.show_project, nav.show_server) = (time, project, server);
 }
 
+/// The Inbox layout this build keeps, with an archived session under its fold (`open` or not).
+#[cfg(not(target_arch = "wasm32"))]
+fn inbox(s: &mut App, open: bool) {
+    sidebar_rows(s, false, false, false);
+    s.settings.new_navigation.row_details = crate::settings::new_navigation::RowDetails::Detailed;
+    let now = *s.now_ms;
+    s.requests.insert(("ses_fx0003aaaaaaaaaaaaaaaaaa".into(), "que_fx0001".into()));
+    for (id, busy) in [
+        ("ses_fx0006aaaaaaaaaaaaaaaaaa", 95_000),
+        ("ses_fx0018aaaaaaaaaaaaaaaaaa", 12_000),
+        ("ses_fx0012aaaaaaaaaaaaaaaaaa", 7_300_000),
+        ("ses_fx0013aaaaaaaaaaaaaaaaaa", 600_000),
+    ] {
+        s.running.insert(id.to_owned());
+        if let Some(info) = s.sessions.iter_mut().find(|i| i.id == id) {
+            info.busy = opencode_kit::model::OptTimestamp::some(now - busy);
+        }
+    }
+    if let Some(info) = s.sessions.iter_mut().find(|i| i.id == "ses_fx0007aaaaaaaaaaaaaaaaaa") {
+        info.set_outcome(Some("failed"));
+    }
+    if let Some(info) = s.sessions.iter_mut().find(|i| i.id == "ses_fx0009aaaaaaaaaaaaaaaaaa") {
+        info.set_archived(opencode_kit::model::OptTimestamp::some(now));
+    }
+    if open {
+        crate::shell::navigation::state_mut(s).collapsed.insert("archived".to_owned());
+    }
+}
+
 /// The Recent sidebar with three sessions hidden (forever, for a day, until reply), its Hidden
 /// section folded or `open`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -273,6 +302,8 @@ rune_register::register!(SCENE_LIST: Scene = [
             crate::tabs::pins::update(s, |d| d.pin(crate::tabs::pins::PinRef::new(srv.clone(), id)));
         }
     }),
+    ("layout-inbox", |s| inbox(s, false)),
+    ("layout-inbox-archived", |s| inbox(s, true)),
     ("sidebar-rows-none", |s| sidebar_rows(s, false, false, false)),
     ("sidebar-recent-pinned", |s| {
         sidebar_rows(s, false, false, false);

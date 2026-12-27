@@ -26,7 +26,7 @@ pub(crate) const NO_PROJECT: &str = "project:none";
 pub(crate) const HIDDEN: &str = "hidden";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Zone { Pinned, Hidden, Active }
+enum Zone { Pinned, Hidden, Archived, Active }
 
 #[derive(Clone)]
 struct SessionEntry {
@@ -190,19 +190,23 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
         // Hidden for any while (an hour to forever, or until reply): listed only in Hidden, at the
         // bottom. Server-archived sessions aren't read into the list, so they stay out.
         let in_hidden = !is_active && !orphan_subagent && eff_hidden(idx, s) && !eff_archived(idx, s);
-        if is_listed && !orphan_subagent && (is_active || in_hidden) {
+        // The Inbox layout lists archived sessions under a fold of their own.
+        let in_archive = settings.inbox() && !is_active && s.parent_id.is_none() && eff_archived(idx, s) && !eff_hidden(idx, s);
+        if is_listed && !orphan_subagent && (is_active || in_hidden || in_archive) {
             base_count += 1;
         }
         if !is_listed || (orphan_subagent && !is_sel && !needs_you(idx)) {
             zones.push(None);
             continue;
         }
-        if !is_sel && !is_active && !in_hidden {
+        if !is_sel && !is_active && !in_hidden && !in_archive {
             zones.push(None);
             continue;
         }
         let z = if in_hidden {
             Zone::Hidden
+        } else if in_archive {
+            Zone::Archived
         } else if pin_set.contains(&*s.key) && (is_active || is_sel) {
             Zone::Pinned
         } else {
@@ -253,6 +257,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
 
     let mut placed: Vec<usize> = Vec::new();
     let mut hidden_list: Vec<usize> = Vec::new();
+    let mut archived_list: Vec<usize> = Vec::new();
     for idx in 0..n {
         if parent_idx[idx].is_some() {
             continue;
@@ -272,6 +277,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
         match zones[idx] {
             Some(Zone::Active) => placed.push(idx),
             Some(Zone::Hidden) => hidden_list.push(idx),
+            Some(Zone::Archived) => archived_list.push(idx),
             _ => {}
         }
     }
@@ -292,6 +298,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
     }
     let pinned_entries = flatten.flatten_roots(pinned_roots);
     let hidden_entries = build_entries(hidden_list, &cmp_recent);
+    let archived_entries = build_entries(archived_list, &cmp_recent);
 
     let draft_rows = build_draft_rows(&input.drafts);
 
@@ -337,6 +344,17 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
             Some(SectionHeading::Status(StatusBucket::Idle)),
             build_entries(body_sessions, &cmp_recent),
         )),
+        GroupBy::Status if settings.inbox() => {
+            // Needs attention is only what waits on an answer, longest first; Recent is the rest,
+            // unread and failed among them.
+            let (mut needs, recent): (Vec<usize>, Vec<usize>) = body_sessions
+                .into_iter()
+                .partition(|&idx| matches!(status_of(idx, &input.sessions[idx]), Status::Approval | Status::Question));
+            let since = |idx: usize| requests.get(&idx).map_or(i64::MAX, |r| r.since);
+            needs.sort_unstable_by(|&a, &b| since(a).cmp(&since(b)).then_with(|| cmp_recent(&a, &b)));
+            specs.push(Spec::sessions("status:needs-you", SectionKind::Group, Some(SectionHeading::Status(StatusBucket::NeedsYou)), flatten.flatten_roots(needs)));
+            specs.push(Spec::sessions("status:idle", SectionKind::Group, Some(SectionHeading::Status(StatusBucket::Idle)), build_entries(recent, &cmp_recent)));
+        }
         GroupBy::Status => {
             // Unread: waiting on an approval or answer, failed, or finished and not looked at yet.
             let (mut needs, mut run, mut idle) = (Vec::new(), Vec::new(), Vec::new());
@@ -462,6 +480,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
         }
     }
 
+    specs.push(Spec::sessions("archived", SectionKind::Archived, Some(SectionHeading::Archived), archived_entries));
     specs.push(Spec::sessions(HIDDEN, SectionKind::Hidden, Some(SectionHeading::Hidden), hidden_entries));
     specs.push(Spec::sessions("working", SectionKind::Working, Some(SectionHeading::Running), shelf_entries));
 
@@ -474,7 +493,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
             depth: entry.depth,
             subagents: entry.subagents,
             pinned: pin_set.contains(&*s.key),
-            archived: zones[idx] == Some(Zone::Hidden),
+            archived: matches!(zones[idx], Some(Zone::Hidden | Zone::Archived)),
             hidden_until_reply: !eff_archived(idx, s) && super::hide::is_hidden_until_reply(s, s.hidden_at),
             more: entry.more,
             epoch: 0,

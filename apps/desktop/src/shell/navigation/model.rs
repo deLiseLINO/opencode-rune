@@ -263,6 +263,8 @@ pub enum SectionKind {
     Working,
     /// Every hidden session, folded at the bottom of Sort: Recent.
     Hidden,
+    /// The Inbox layout's archived sessions, folded at first.
+    Archived,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +311,7 @@ pub enum SectionHeading {
     User { id: String, name: String },
     Running,
     Hidden,
+    Archived,
 }
 
 /// When all of a project's rows moved to Running, its heading links there instead of folding.

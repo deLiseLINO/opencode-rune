@@ -2,6 +2,7 @@
 //! (`packages/app/src/shell/navigation/source.ts`, `opencode#67793`).
 
 mod branches;
+mod cutoff;
 
 use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "perf-monitor")]
@@ -45,6 +46,8 @@ pub(crate) struct SessionCache {
     subagents_map: Option<Rc<HashMap<String, SubagentView>>>,
     empty_subagents: Option<Rc<HashMap<String, SubagentView>>>,
     last_branch_sync: Option<branches::BranchSyncMark>,
+    /// The Inbox layout's per-server cutoffs (`sidebar.inbox` `serverCutoffs`), read once.
+    cutoffs: Option<HashMap<String, i64>>,
 }
 
 #[cfg(feature = "perf-monitor")]
@@ -763,6 +766,9 @@ pub fn collect_input(s: &App) -> ViewInput {
 
     let selected = resolve_selected_with(s, &here, show_subagents, &server_filter);
 
+    if s.settings.new_navigation.inbox() {
+        cutoff::drop_before(&mut nav_state.session_cache.borrow_mut(), &mut sessions, &pin_keys, selected.as_deref());
+    }
     sessions.retain(|row| !crate::plugin_host::services::session::owners::is_hidden(s, &row.id));
     for row in &mut sessions {
         if let Some(badge) = crate::plugin_host::services::session::owners::badge_of(s, &row.id) {
