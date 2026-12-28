@@ -7,9 +7,13 @@ use crate::model::{self, Delivery};
 
 /// Returns the byte offset of `^` and the query after it when the word before the caret starts
 /// with `^` and is nearer than any `@`. Leaves `x^2` and `@` mentions alone.
+///
+/// `ˆ` (U+02C6) counts as `^`: it is what the key types on layouts where it is a dead key
+/// (US International), followed by a space or a letter that takes no circumflex.
 pub fn model_trigger(before: &str) -> Option<(usize, &str)> {
-    let at = before.rfind(['^', '@'])?;
-    let query = before[at..].strip_prefix('^')?;
+    const CARET: [char; 2] = ['^', '\u{2c6}'];
+    let at = before.rfind(|c| c == '@' || CARET.contains(&c))?;
+    let query = before[at..].strip_prefix(CARET)?;
     if before[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) || query.chars().any(char::is_whitespace) {
         return None;
     }
